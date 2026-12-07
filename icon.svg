@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a5cb3"/><stop offset="1" stop-color="#1a4590"/></linearGradient></defs>
+  <rect width="512" height="512" fill="url(#g)"/>
+  <g transform="rotate(-6 256 270)">
+    <rect x="96" y="126" width="320" height="280" rx="22" fill="#0f2d63" opacity=".35" transform="translate(8 14)"/>
+    <rect x="96" y="126" width="320" height="280" rx="22" fill="#ffffff"/>
+    <rect x="96" y="178" width="320" height="6" fill="#e0453a"/>
+    <g stroke="#dde7f6" stroke-width="3"><line x1="96" y1="236" x2="416" y2="236"/><line x1="96" y1="290" x2="416" y2="290"/><line x1="96" y1="344" x2="416" y2="344"/></g>
+    <text x="256" y="350" text-anchor="middle" font-family="Times New Roman, serif" font-size="190" font-weight="700" fill="#152238">עב</text>
+  </g>
+</svg>

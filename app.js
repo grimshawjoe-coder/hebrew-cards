@@ -25,7 +25,7 @@ let store = null;
 try { store = window.localStorage; store.setItem('_t', '1'); store.removeItem('_t'); } catch (e) { store = null; }
 const DEF = {
   cards: {}, stats: {}, edits: {}, added: [], seen: null, arrived: [],
-  settings: {newPerDay: 10, vowels: 'always', translit: true, autoplay: true},
+  settings: {newPerDay: 10, dailyGoal: 10, vowels: 'always', translit: true, autoplay: true},
   filters: {cats: {}, srcs: {}, dir: 'he'}
 };
 function load(src) {
@@ -163,6 +163,85 @@ function label(c, now) {
   return m < 60 ? m + 'm' : Math.round(m / 60) + 'h';
 }
 function newLeft() { const t = today(); return Math.max(0, D.settings.newPerDay + (t.extra || 0) - (t.new || 0)); }
+
+/* ------------------------------------------------------------ grades and what's due */
+// A card's grade is its chance of being remembered right now, on the FSRS forgetting
+// curve. A card that has moved on to day-long gaps is treated as having a memory
+// strength equal to its current gap, so it sits at 90% on the day it falls due and
+// keeps fading if it waits. Cards still in their minute-long learning steps count as F.
+const DAY = 864e5, DECAY = -0.5, FACTOR = 19 / 81;
+const GRADES = ['F', 'E', 'D', 'C', 'B', 'A'];
+function recall(c, now) {
+  const t = Math.max(0, (now - (c.last || now)) / DAY);
+  if (c.s === 2) return Math.pow(1 + FACTOR * t / Math.max(1, c.ivl), DECAY);
+  return Math.min(0.49, Math.pow(1 + FACTOR * t / 0.1, DECAY));
+}
+const letter = r => r >= 0.9 ? 'A' : r >= 0.8 ? 'B' : r >= 0.7 ? 'C' : r >= 0.6 ? 'D' : r >= 0.5 ? 'E' : 'F';
+const DUE = [['now', 'Now'], ['day', '<24hr'], ['week', '<1wk'], ['month', '<30d'], ['later', '30d+']];
+// Grade and due counts for a set of words, in the directions being studied.
+function summary(ws, now) {
+  const out = {cards: 0, neu: 0, started: 0, sum: 0, g: {F: 0, E: 0, D: 0, C: 0, B: 0, A: 0}, due: {now: 0, day: 0, week: 0, month: 0, later: 0}};
+  for (const w of ws) for (const d of dirs()) {
+    out.cards++;
+    const c = D.cards[w.id + ':' + d];
+    if (!c) { out.neu++; continue; }
+    const r = recall(c, now);
+    out.started++; out.sum += r; out.g[letter(r)]++;
+    const left = c.due - now;
+    out.due[left <= 0 ? 'now' : left < DAY ? 'day' : left < 7 * DAY ? 'week' : left < 30 * DAY ? 'month' : 'later']++;
+  }
+  out.score = out.started ? out.sum / out.started : null;
+  return out;
+}
+const pctOf = (n, of) => of ? Math.round(n / of * 100) : 0;
+const gradeText = s => s.score == null ? 'Not started' : Math.round(s.score * 100) + '% ' + letter(s.score);
+const gradeCls = s => s.score == null ? 'off' : s.score >= 0.8 ? 'known' : s.score >= 0.6 ? 'rev' : 'hard';
+
+/* ------------------------------------------------------------ study history */
+// D.stats keeps one entry per day: new (first answers), rev (all answers), extra,
+// plus a1..a4 (Again/Hard/Good/Easy) and ms (time spent). Days before
+// 11 Dec 2026 only have new and rev.
+const fmtN = n => n >= 1000 ? (Math.round(n / 100) / 10).toString().replace(/\.0$/, '') + 'k' : String(n);
+const fmtFull = n => Number(n || 0).toLocaleString('en-GB');
+function fmtDur(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.round(s / 60);
+  return m < 60 ? m + 'm' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+const dayT = k => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d).getTime(); };
+const weekStart = t => { const d = new Date(sod(t)); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return d.getTime(); };
+const shortDate = t => new Date(t).toLocaleDateString('en-GB', {day: 'numeric', month: 'short'});
+function history(now) {
+  const h = {rev: 0, neu: 0, a: [0, 0, 0, 0], ms: 0, timed: 0, timedFrom: null, active: 0, best: null, first: null, days: []};
+  for (const k of Object.keys(D.stats).sort()) {
+    const s = D.stats[k], rev = s.rev || 0;
+    if (!rev) continue;
+    const t = dayT(k), a = [s.a1 || 0, s.a2 || 0, s.a3 || 0, s.a4 || 0], n = a[0] + a[1] + a[2] + a[3];
+    h.days.push({t, rev, neu: s.new || 0});
+    h.rev += rev; h.neu += s.new || 0; h.active++;
+    if (h.first == null) h.first = t;
+    if (!h.best || rev > h.best.rev) h.best = {t, rev};
+    if (n) { if (h.timedFrom == null) h.timedFrom = t; h.timed += n; h.ms += s.ms || 0; for (let i = 0; i < 4; i++) h.a[i] += a[i]; }
+  }
+  h.avgMs = h.timed ? h.ms / h.timed : 8000;
+  const since = n => h.days.filter(d => d.t >= addDays(now, -(n - 1)));
+  h.last7 = since(7).reduce((x, d) => x + d.rev, 0);
+  h.last30 = since(30).reduce((x, d) => x + d.rev, 0);
+  h.goalDays = since(30).filter(d => d.rev >= D.settings.dailyGoal).length;
+  const w0 = weekStart(now), byWeek = new Map();
+  for (const d of h.days) { const w = weekStart(d.t), e = byWeek.get(w) || {rev: 0, neu: 0}; e.rev += d.rev; e.neu += d.neu; byWeek.set(w, e); }
+  h.weeks = [];
+  for (let i = 11; i >= 0; i--) { const t = addDays(w0, -7 * i), e = byWeek.get(t) || {rev: 0, neu: 0}; h.weeks.push({t, rev: e.rev, neu: e.neu}); }
+  h.nWeeks = h.first == null ? 0 : Math.round((w0 - weekStart(h.first)) / (7 * DAY)) + 1;
+  h.perWeek = h.nWeeks ? Math.round(h.rev / h.nWeeks) : 0;
+  return h;
+}
+// Rough time for the cards waiting: a new word takes about three answers, a card being learned two.
+function estimate(nn, nl, nr) {
+  const m = Math.ceil((nn * 3 + nl * 2 + nr * 1.1) * history(Date.now()).avgMs / MIN);
+  return m <= 1 ? 'about a minute' : 'about ' + m + ' min';
+}
 function pools(now) {
   const learn = [], rev = [], neu = [], end = addDays(now, 1);
   for (const w of selected()) for (const d of dirs()) {
@@ -208,7 +287,7 @@ function pick(now) {
 }
 function nextCard() {
   if (S.mode === 'cram') { S.cur = S.q.length ? S.q[0] : null; S.rev = false; renderStudy(); return; }
-  S.cur = pick(Date.now()); S.rev2 = false; S.prev = null; renderStudy();
+  S.cur = pick(Date.now()); S.rev2 = false; S.prev = null; S.shown = Date.now(); renderStudy();
 }
 function reveal() {
   if (!S || !S.cur) return;
@@ -240,6 +319,8 @@ function grade(g) {
   D.cards[k] = c;
   if (!old) t.new = (t.new || 0) + 1;
   t.rev = (t.rev || 0) + 1;
+  t['a' + g] = (t['a' + g] || 0) + 1;
+  t.ms = (t.ms || 0) + Math.min(MIN, Math.max(0, Date.now() - (S.shown || Date.now())));
   if (c.s === 1 || c.s === 3) S.learn.push(k);
   S.n++; S.done++;
   save(); nextCard();
@@ -250,7 +331,7 @@ function undo() {
   if (h.old) D.cards[h.k] = h.old; else delete D.cards[h.k];
   D.stats[ymd(Date.now())] = h.t;
   S.learn = h.learn; S.rev = h.rev; S.neu = h.neu; S.n = h.n; S.done = h.done;
-  S.cur = h.k; S.rev2 = false; save(); reveal();
+  S.cur = h.k; S.rev2 = false; S.shown = Date.now(); save(); reveal();
 }
 
 function cardFront(w, dir) {
@@ -336,7 +417,7 @@ function doneHtml(now) {
 let VIEW = 'study', wq = '', wcat = '', wstat = '', wlimit = 80;
 function route() {
   const h = (location.hash || '').replace('#', '');
-  VIEW = ['study', 'words', 'inbox', 'options'].includes(h) ? h : 'study';
+  VIEW = ['study', 'words', 'stats', 'inbox', 'options'].includes(h) ? h : 'study';
   for (const a of document.querySelectorAll('.tabs a')) a.setAttribute('aria-current', a.dataset.tab === VIEW ? 'page' : 'false');
   render();
 }
@@ -344,7 +425,9 @@ function render() {
   const n = D.arrived.length, b = $('#badge');
   b.hidden = !n; b.textContent = n;
   const v = $('#view');
+  hideTip();
   if (VIEW === 'words') v.innerHTML = wordsView();
+  else if (VIEW === 'stats') v.innerHTML = statsView();
   else if (VIEW === 'inbox') v.innerHTML = inboxView();
   else if (VIEW === 'options') v.innerHTML = settingsView();
   else v.innerHTML = studyView();
@@ -367,7 +450,9 @@ function studyView() {
     <div class="bar" role="img" aria-label="${known} known, ${rev} reviewing, ${lrn} learning out of ${sel.length}"><i class="k" style="width:${pct(known)}"></i><i class="r" style="width:${pct(rev)}"></i><i class="lr" style="width:${pct(lrn)}"></i></div>
     <div class="legend"><span><i style="background:var(--m)"></i>${known} known</span><span><i style="background:color-mix(in srgb,var(--m) 45%,transparent)"></i>${rev} reviewing</span><span><i style="background:var(--rule)"></i>${lrn} learning</span><span>${sel.length - known - rev - lrn} not started</span></div>
     <div class="go">${any ? '' : `<p class="msg">${p.neuAll ? "You've learned today's new words. Nice work." : 'Nothing due in what you picked.'}</p>`}
-      ${any ? `<button class="btn pri wide" data-act="start">Study now</button>` : (p.neuAll ? `<button class="btn pri wide" data-act="more">Learn 10 more new words</button>` : `<button class="btn pri wide" data-act="cram">Quick practice</button>`)}</div></div>
+      ${any ? `<button class="btn pri wide" data-act="start">Study now <small class="est">· ${esc(estimate(nn, nl, nr))}</small></button>` : (p.neuAll ? `<button class="btn pri wide" data-act="more">Learn 10 more new words</button>` : `<button class="btn pri wide" data-act="cram">Quick practice</button>`)}</div></div>
+
+  <section>${wordsChartCard(sel, now, 'The words you picked')}</section>
 
   <section><h2>What to study</h2>
     <div class="seg" role="group" aria-label="Direction">
@@ -411,6 +496,85 @@ function inboxView() {
     <p>Once the shared word list is set up, your girlfriend gets her own page to send you words, with her own recording of each one. They'll show up here, and you can add them to your cards with one tap.</p></div></section>`;
 }
 
+/* ------------------------------------------------------------ charts */
+// Column chart. items: {label, value, tip, cls ('hot' = needs work, 'neu' = not started), show (label the cap)}.
+// Every column is a hover/focus target with the value in a tooltip; optional dashed goal line.
+function colChart(name, items, opts) {
+  opts = opts || {};
+  const top = Math.max(1, ...items.map(i => i.value), opts.goal ? opts.goal * 1.15 : 0);
+  const cols = items.map(i => {
+    const h = i.value ? Math.max(1.5, i.value / top * 100) : 0, show = i.show !== false && i.value > 0;
+    return `<div class="col" tabindex="0" data-tip="${esc(i.tip)}" data-tipv="${esc(fmtFull(i.value))}" aria-label="${esc(fmtFull(i.value) + ' ' + i.tip)}"><i class="${i.cls || ''}" style="height:${h.toFixed(2)}%">${show ? `<b>${fmtN(i.value)}</b>` : ''}</i></div>`;
+  }).join('');
+  const goal = opts.goal ? `<div class="goal" style="bottom:${(opts.goal / top * 100).toFixed(2)}%" aria-hidden="true"><span>${esc(opts.goalLabel)}</span></div>` : '';
+  return `<div class="chart${opts.goal ? ' hasgoal' : ''}" role="group" aria-label="${esc(name)}"><div class="plot" style="grid-template-columns:repeat(${items.length},minmax(0,1fr))">${goal}${cols}</div>
+    <div class="xl" aria-hidden="true" style="grid-template-columns:repeat(${items.length},minmax(0,1fr))">${items.map(i => `<span>${esc(i.label)}</span>`).join('')}</div></div>`;
+}
+const cardsWord = n => n === 1 ? 'card' : 'cards';
+let CHART = 'grade';
+function wordsChartCard(ws, now, title) {
+  const s = summary(ws, now);
+  let chart, note;
+  if (CHART === 'grade') {
+    chart = colChart('Cards by grade', [{label: 'New', value: s.neu, cls: 'neu', tip: `new ${cardsWord(s.neu)}, not studied yet`}]
+      .concat(GRADES.map(g => ({label: g, value: s.g[g], cls: g === 'F' ? 'hot' : '', tip: `${cardsWord(s.g[g])} at grade ${g} (${pctOf(s.g[g], s.cards)}%)`}))));
+    note = s.started ? 'Grade is your chance of remembering a card right now: A is 90% or more, then B 80%, C 70%, D 60%, E 50%. F is below 50%, or still learning.' : 'Grades show up once you start studying these words.';
+  } else {
+    chart = colChart('Cards by when they are due', [{label: 'New', value: s.neu, cls: 'neu', tip: `new ${cardsWord(s.neu)}, not studied yet`}]
+      .concat(DUE.map(([k, n]) => ({label: n, value: s.due[k], cls: k === 'now' ? 'hot' : '', tip: `${cardsWord(s.due[k])} ${k === 'now' ? 'due now' : 'due in ' + {day: 'the next 24 hours', week: 'the next week', month: 'the next 30 days', later: '30 days or more'}[k]} (${pctOf(s.due[k], s.cards)}%)`}))));
+    note = s.started ? `${fmtFull(s.due.now)} of ${fmtFull(s.cards)} ${cardsWord(s.cards)} due now (${pctOf(s.due.now, s.cards)}%).` : 'Due dates show up once you start studying these words.';
+  }
+  return `<div class="card"><div class="top"><span>${esc(title)}</span><span class="tag">${esc(gradeText(s))}</span></div><div class="pbody">
+    <div class="seg in" role="group" aria-label="Chart">${[['grade', 'Grade'], ['due', 'When due']].map(([k, n]) => `<button data-chart="${k}" aria-pressed="${CHART === k}">${n}</button>`).join('')}</div>
+    ${chart}<p class="cnote">${esc(note)}</p></div></div>`;
+}
+const tile = (label, value, sub, wide) => `<div class="tile${wide ? ' wide' : ''}"><span>${esc(label)}</span><b>${esc(value)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</div>`;
+
+function statsView() {
+  const now = Date.now(), h = history(now), t = today(), goal = D.settings.dailyGoal;
+  const all = WORDS.filter(w => !w.off), s = summary(all, now);
+  const mode = {he: 'Hebrew first cards', en: 'English first cards', both: 'Cards both ways'}[D.filters.dir] || '';
+
+  const overview = `<div class="card"><div class="top"><span>All your words</span><span class="tag">${esc(mode)}</span></div><div class="pbody"><div class="tiles">
+    ${tile('Words', fmtFull(all.length))}${tile('Cards started', fmtFull(s.started), 'of ' + fmtFull(s.cards))}
+    ${tile('Due now', fmtFull(s.due.now))}${tile('Overall grade', s.score == null ? 'None yet' : Math.round(s.score * 100) + '% ' + letter(s.score))}</div></div></div>`;
+
+  const ok = h.a[2] + h.a[3];
+  const answers = `<section class="card"><div class="top"><span>How you answered</span></div><div class="pbody">
+    <div class="tiles">${tile('Reviews', fmtFull(h.rev))}${tile('Time spent', h.timed ? fmtDur(h.ms) : 'Not yet')}
+    ${tile('Success rate', h.timed ? pctOf(ok, h.timed) + '%' : 'Not yet', 'Good or Easy')}${tile('Average per card', h.timed ? fmtDur(h.avgMs) : 'Not yet')}</div>
+    ${h.timed ? colChart('Answers by button', ['Again', 'Hard', 'Good', 'Easy'].map((n, i) => ({label: n, value: h.a[i], cls: i ? '' : 'hot', tip: `answered ${n} (${pctOf(h.a[i], h.timed)}%)`}))) : ''}
+    <p class="cnote">${h.timed ? (h.timed < h.rev ? `Answers and time are counted from ${shortDate(h.timedFrom)}. Before that the app only kept how many cards you did each day.` : 'Success rate counts Good and Easy as remembered.') : 'Your answers and time show up here after your next study session.'}</p></div></section>`;
+
+  const wk = h.weeks, cur = wk[wk.length - 1], best = Math.max(...wk.map(w => w.rev));
+  const weekly = `<section class="card"><div class="top"><span>Reviews by week</span><span class="tag">Goal ${fmtFull(goal * 7)} a week</span></div><div class="pbody">
+    <div class="tiles">${tile('This week', fmtFull(cur.rev), 'of ' + fmtFull(goal * 7))}${tile('Per week', fmtFull(h.perWeek), h.first == null ? 'average' : 'average since ' + shortDate(h.first))}
+    ${tile('Last 7 days', fmtFull(h.last7))}${tile('Last 30 days', fmtFull(h.last30))}</div>
+    ${colChart('Reviews per week, last 12 weeks', wk.map((w, i) => ({label: (wk.length - 1 - i) % 3 === 0 ? shortDate(w.t) : '', value: w.rev, show: i === wk.length - 1 || (w.rev === best && best > 0), tip: `reviews, week of ${shortDate(w.t)}${w.neu ? ` (${fmtFull(w.neu)} new)` : ''}`})), {goal: goal * 7, goalLabel: 'Goal ' + fmtFull(goal * 7)})}
+    <details class="tview"><summary>Show as a table</summary><table><thead><tr><th scope="col">Week of</th><th scope="col">New words</th><th scope="col">All reviews</th></tr></thead>
+      <tbody>${wk.slice().reverse().map(w => `<tr><td>${esc(shortDate(w.t))}</td><td>${fmtFull(w.neu)}</td><td>${fmtFull(w.rev)}</td></tr>`).join('')}</tbody></table></details></div></section>`;
+
+  const st = streak();
+  const momentum = `<section class="card"><div class="top"><span>Keeping it going</span><span class="tag">Goal ${fmtFull(goal)} a day</span></div><div class="pbody"><div class="tiles">
+    ${tile('Today', fmtFull(t.rev || 0), 'of ' + fmtFull(goal) + ' reviews')}${tile('Streak', fmtFull(st), st === 1 ? 'day' : 'days in a row')}
+    ${tile('Goal met', fmtFull(h.goalDays), 'of the last 30 days')}${tile('Days studied', fmtFull(h.active), 'in total')}
+    ${tile('Best day', h.best ? fmtFull(h.best.rev) : '0', h.best ? 'reviews on ' + new Date(h.best.t).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric'}) : '', true)}</div></div></section>`;
+
+  const groups = CATS.map(c => ({name: c.name, ws: all.filter(w => w.cat === c.id)}));
+  if (all.some(w => !w.cat)) groups.push({name: 'No category', ws: all.filter(w => !w.cat)});
+  const rows = groups.filter(g => g.ws.length).map(g => Object.assign(g, {s: summary(g.ws, now)}))
+    .sort((a, b) => (b.s.due.now - a.s.due.now) || ((a.s.score == null ? 2 : a.s.score) - (b.s.score == null ? 2 : b.s.score)));
+  const part = (n, of, cls) => n ? `<i class="${cls}" style="flex:${n} 1 0"></i>` : '';
+  const cats = `<section class="card"><div class="top"><span>By category</span></div>
+    <div class="legend in"><span><i style="background:var(--bar)"></i>Not due yet</span><span><i style="background:var(--barhot)"></i>Due now</span><span><i style="background:var(--barnew)"></i>New</span></div>
+    <ul class="list">${rows.map(g => { const x = g.s, later = x.started - x.due.now; return `<li class="crow"><div><span>${esc(g.name)}</span><small>${g.ws.length} words · ${x.due.now ? fmtFull(x.due.now) + ' due now' : 'nothing due'}</small></div>
+      <span class="pill ${gradeCls(x)}">${esc(gradeText(x))}</span>
+      <div class="mini" role="img" aria-label="${esc(`${later} not due yet, ${x.due.now} due now, ${x.neu} new`)}">${part(later, x.cards, 'k')}${part(x.due.now, x.cards, 'hot')}${part(x.neu, x.cards, 'neu')}</div></li>`; }).join('')}</ul></section>`;
+
+  return `<div class="head"><div><h1>Stats</h1><p class="sub">${h.first == null ? 'Nothing studied yet' : `Studying since ${new Date(h.first).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric'})}`}</p></div></div>
+  ${overview}${answers}${weekly}${momentum}${cats}`;
+}
+
 function settingsView() {
   const s = D.settings;
   const bySrc = SOURCES.map(x => [x.name, WORDS.filter(w => w.src.includes(x.id)).length]).filter(x => x[1]);
@@ -418,6 +582,8 @@ function settingsView() {
   <div class="card"><div class="top"><span>Studying</span></div><div class="pbody">
     <label class="toggle"><span>New words per day<small>Reviews are never limited.</small></span>
       <select id="s-new">${[5, 10, 15, 20, 30, 50].map(n => `<option${s.newPerDay === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label class="toggle"><span>Daily goal<small>Reviews a day. Stats counts the days you reach it.</small></span>
+      <select id="s-goal">${[10, 20, 30, 50, 100].map(n => `<option${s.dailyGoal === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
     <label class="toggle"><span>Vowel marks<small>Real Hebrew is usually written without them.</small></span>
       <select id="s-vow"><option value="always"${s.vowels === 'always' ? ' selected' : ''}>Always</option><option value="answer"${s.vowels === 'answer' ? ' selected' : ''}>Only on the answer</option><option value="never"${s.vowels === 'never' ? ' selected' : ''}>Never</option></select></label>
     <label class="toggle"><span>Show pronunciation<small>Stressed syllable in bold.</small></span><input type="checkbox" id="s-tr"${s.translit ? ' checked' : ''}></label>
@@ -499,6 +665,7 @@ document.addEventListener('click', e => {
   if (b.dataset.dir) { D.filters.dir = b.dataset.dir; save(); render(); return; }
   if (b.dataset.cat) { const k = b.dataset.cat; D.filters.cats[k] = !catOn(k); save(); render(); return; }
   if (b.dataset.src) { const k = b.dataset.src; D.filters.srcs[k] = D.filters.srcs[k] === false; save(); render(); return; }
+  if (b.dataset.chart) { CHART = b.dataset.chart; render(); return; }
   if (b.dataset.word) { wordSheet(b.dataset.word); return; }
   const id = b.dataset.id, ok = b.dataset.confirmed;
   switch (b.dataset.act) {
@@ -587,6 +754,7 @@ document.addEventListener('change', e => {
   if (t.id === 'wcat') { wcat = t.value; wlimit = 80; render(); return; }
   if (t.id === 'wstat') { wstat = t.value; wlimit = 80; render(); return; }
   if (t.id === 's-new') s.newPerDay = +t.value;
+  else if (t.id === 's-goal') s.dailyGoal = +t.value;
   else if (t.id === 's-vow') s.vowels = t.value;
   else if (t.id === 's-tr') s.translit = t.checked;
   else if (t.id === 's-au') s.autoplay = t.checked;
@@ -607,6 +775,25 @@ document.addEventListener('keydown', e => {
   if (e.key === 'z' || e.key === 'u') undo();
 });
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
+
+/* chart tooltips: value first, then what it is; same on hover, tap and keyboard focus */
+let tipEl = null;
+function showTip(el) {
+  if (!tipEl) { tipEl = document.createElement('div'); tipEl.className = 'tip'; tipEl.setAttribute('role', 'tooltip'); document.body.appendChild(tipEl); }
+  tipEl.textContent = '';
+  const b = document.createElement('b'); b.textContent = el.dataset.tipv || '';
+  tipEl.append(b, ' ' + (el.dataset.tip || ''));
+  tipEl.hidden = false;
+  const bar = (el.querySelector('i') || el).getBoundingClientRect(), r = tipEl.getBoundingClientRect();
+  const x = Math.max(8, Math.min(innerWidth - r.width - 8, bar.left + bar.width / 2 - r.width / 2));
+  let y = Math.min(bar.top, el.getBoundingClientRect().bottom - 20) - r.height - 10;
+  if (y < 8) y = bar.bottom + 10;
+  tipEl.style.left = x + 'px'; tipEl.style.top = y + 'px';
+}
+function hideTip() { if (tipEl) tipEl.hidden = true; }
+document.addEventListener('pointerover', e => { const el = e.target.closest && e.target.closest('[data-tip]'); if (el) showTip(el); else hideTip(); });
+document.addEventListener('focusin', e => { const el = e.target.closest && e.target.closest('[data-tip]'); if (el) showTip(el); else hideTip(); });
+window.addEventListener('scroll', hideTip, {passive: true, capture: true});
 window.addEventListener('hashchange', () => { closeSheet(); route(); });
 
 /* ------------------------------------------------------------ boot */

@@ -10,7 +10,7 @@ const SOURCES = [
   {id: 'inbox', name: 'Sent to me'}];
 const SRC_NAME = Object.fromEntries(SOURCES.map(s => [s.id, s.name]));
 const NEW_ORDER = {inbox: 0, mine: 0, preply: 1, duolingo: 1, textbook: 2};
-const MIN = 6e4, STEPS = [1, 10], RELEARN = [10], AHEAD = 20 * MIN;
+const MIN = 6e4, STEPS = [1, 10], RELEARN = [10], AHEAD = 20 * MIN, IVL_MAX = 365, LAPSE_MAX = 30;
 const KEY = 'hebrew-cards-v1';
 
 const $ = s => document.querySelector(s);
@@ -42,7 +42,8 @@ function load(src) {
   d.log = {};
   for (const k of Object.keys(log)) { const ok = Array.isArray(log[k]) ? log[k].filter(e => Array.isArray(e) && e[0] > 0 && e[1] >= 0 && e[1] <= 4) : []; if (ok.length) d.log[k] = ok; }
   // Progress from before the review log (12 Dec 2026) only kept each card's latest answer: start its log with that.
-  for (const k of Object.keys(d.cards)) { const c = d.cards[k]; if (!d.log[k] && c && c.last && c.lastG) d.log[k] = [[Math.floor(c.last / 1000), c.lastG]]; }
+  // Cards started from AlgoApp are left out: the log is only for answers given here.
+  for (const k of Object.keys(d.cards)) { const c = d.cards[k]; if (!d.log[k] && c && c.last && c.lastG && !c.algo) d.log[k] = [[Math.floor(c.last / 1000), c.lastG]]; }
   return d;
 }
 let D = load();
@@ -85,16 +86,18 @@ function sayHtml(tr) {
   if (!tr) return '';
   return esc(tr).split(/(\s+|-)/).map(p => /[A-Z]/.test(p) && p === p.toUpperCase() ? '<b>' + p + '</b>' : p).join('');
 }
+// Forgotten twice, or wrong last time. A word brought over from AlgoApp also counts until its gap reaches a week.
+const hardCard = c => c.lapses >= 2 || c.lastG === 1 || !!(c.algo && c.ivl < 7);
 function status(w) {
   const cs = ['he', 'en'].map(d => D.cards[w.id + ':' + d]).filter(Boolean);
   if (w.off) return ['off', 'Hidden'];
   if (!cs.length) return ['new', 'New'];
-  if (cs.some(c => c.lapses >= 2 || c.lastG === 1)) return ['hard', 'Hard'];
+  if (cs.some(hardCard)) return ['hard', 'Hard'];
   if (cs.some(c => c.s === 1 || c.s === 3)) return ['learn', 'Learning'];
   if (cs.some(c => c.s === 2 && c.ivl >= 21)) return ['known', 'Known'];
   return ['rev', 'Reviewing'];
 }
-const isHard = w => ['he', 'en'].some(d => { const c = D.cards[w.id + ':' + d]; return c && (c.lapses >= 2 || c.lastG === 1); });
+const isHard = w => ['he', 'en'].some(d => { const c = D.cards[w.id + ':' + d]; return c && hardCard(c); });
 
 /* ------------------------------------------------------------ audio */
 let player = null, PACK = null;
@@ -143,7 +146,7 @@ function nextState(prev, g, now, rnd) {
     else if (g === 3) { c.step++; if (c.step >= STEPS.length) grad(1); else { c.s = 1; c.due = now + STEPS[c.step] * MIN; } }
     else grad(4);
   } else if (c.s === 2) {
-    if (g === 1) { c.lapses++; c.ef = Math.max(1.3, c.ef - 0.2); c.ivl = Math.max(1, Math.round(c.ivl * 0.3)); c.s = 3; c.step = 0; c.due = now + RELEARN[0] * MIN; }
+    if (g === 1) { c.lapses++; c.ef = Math.max(1.3, c.ef - 0.2); c.ivl = Math.min(LAPSE_MAX, Math.max(1, Math.round(c.ivl * 0.3))); c.s = 3; c.step = 0; c.due = now + RELEARN[0] * MIN; }
     else {
       let iv;
       if (g === 2) { iv = c.ivl * 1.2; c.ef = Math.max(1.3, c.ef - 0.15); }
@@ -151,7 +154,7 @@ function nextState(prev, g, now, rnd) {
       else { iv = c.ivl * c.ef * 1.3; c.ef += 0.15; }
       iv = Math.max(c.ivl + 1, Math.round(iv));
       if (iv > 3) iv = Math.round(iv * (0.95 + rnd * 0.1));
-      c.ivl = Math.min(365, iv); c.due = addDays(now, c.ivl);
+      c.ivl = Math.min(IVL_MAX, iv); c.due = addDays(now, c.ivl);
     }
   } else {
     if (g === 1) { c.step = 0; c.due = now + RELEARN[0] * MIN; }
@@ -161,6 +164,25 @@ function nextState(prev, g, now, rnd) {
   }
   c.reps++; c.last = now; c.lastG = g;
   return c;
+}
+// Reads a progress file made from AlgoApp: one row per word, [word id, memory strength in days, difficulty 1 to 10,
+// last answer in unix seconds, its button 1 to 4, answers, times forgotten]. Strength is the gap at which the chance of
+// remembering drops to 90%, which is what a card's gap means here too. It only plans: nothing is saved until importGo.
+function readProgress(text, now) {
+  const o = JSON.parse(text);
+  if (!o || o.app !== 'hebrew-cards' || o.kind !== 'progress' || !DIRNAME[o.dir] || !Array.isArray(o.cards)) throw new Error('bad file');
+  const plan = {dir: o.dir, add: {}, n: 0, due: 0, kept: 0, skipped: 0};
+  for (const r of o.cards) {
+    const ok = Array.isArray(r) && r.length === 7 && r.slice(1).every(x => Number.isFinite(x) && x >= 0);
+    const [id, strength, diff, t, g] = ok ? r : [], last = t * 1000, k = id + ':' + o.dir;
+    if (!ok || !BY_ID.has(id) || !t || last > now || ![1, 2, 3, 4].includes(g) || plan.add[k]) { plan.skipped++; continue; }
+    if (D.cards[k] || D.log[k]) { plan.kept++; continue; } // studied (or reset) here already: leave it alone
+    const ivl = Math.min(IVL_MAX, Math.max(1, Math.round(strength)));
+    const ef = Math.round((2.5 - 0.24 * Math.min(5, Math.max(0, diff - 5))) * 100) / 100; // 2.5 up to difficulty 5, then down to 1.3 at 10
+    const c = plan.add[k] = {s: 2, ef, ivl, step: 0, reps: 0, lapses: 0, last, lastG: g, due: addDays(last, ivl), algo: r.slice(1)};
+    plan.n++; if (c.due <= now) plan.due++;
+  }
+  return plan;
 }
 function label(c, now) {
   if (c.s === 2) {
@@ -633,6 +655,7 @@ function statsView() {
 
 function settingsView() {
   const s = D.settings;
+  const fromAlgo = Object.keys(D.cards).filter(k => D.cards[k].algo && BY_ID.has(k.split(':')[0])).length;
   const bySrc = SOURCES.map(x => [x.name, WORDS.filter(w => w.src.includes(x.id)).length]).filter(x => x[1]);
   return `<div class="head"><div><h1>Settings</h1><p class="sub">Saved on this device.</p></div></div>
   <div class="card"><div class="top"><span>Studying</span></div><div class="pbody">
@@ -648,6 +671,10 @@ function settingsView() {
   <section class="card"><div class="top"><span>Backup</span></div><div class="pbody">
     <p style="margin:0 0 12px;color:var(--muted)">Your progress lives on this device until the shared word list is set up. Copy a backup now and then, and paste it here to restore.</p>
     <div class="row"><button class="btn" data-act="copy-backup">Copy backup</button><button class="btn" data-act="restore">Restore from backup</button></div>
+  </div></section>
+  <section class="card"><div class="top"><span>AlgoApp progress</span></div><div class="pbody">
+    <p style="margin:0 0 12px;color:var(--muted)">${fromAlgo ? `${fromAlgo} word${fromAlgo === 1 ? '' : 's'} started from your AlgoApp progress.` : "Choose your AlgoApp progress file, and words you haven't started here will carry on from where AlgoApp left off."}</p>
+    <button class="btn wide" data-act="import">${fromAlgo ? 'Choose another file' : 'Choose file'}</button><input type="file" id="s-import" accept=".json,application/json" aria-label="AlgoApp progress file" hidden>
   </div></section>
   <section class="card"><div class="top"><span>About your words</span></div><div class="pbody">
     <ul class="facts">${bySrc.map(([n, c]) => `<li>${esc(n)}: ${c} word${c === 1 ? '' : 's'}</li>`).join('')}<li>Word list updated ${esc(window.HEBREW_BUILT || '')}</li><li>Voice: Carmit (Apple), until better voices are added</li></ul>
@@ -675,7 +702,7 @@ function wordSheet(id) {
     const r = recall(c, now), l = letter(r), L = D.log[k] || [], kept = L.length - 1 - L.map(e => e[1]).lastIndexOf(0); // answers since the last reset
     lost += Math.max(0, c.reps - kept);
     const when = c.due <= now ? 'due now' : c.s === 2 ? 'next on ' + shortDate(c.due) : 'still learning';
-    facts.push(`${w.off ? '' : `<span class="pill ${letterCls(l)}">${c.s === 2 ? pct100(r) + '% ' : ''}${l}</span>`}${DIRNAME[d]}: seen ${c.reps} time${c.reps === 1 ? '' : 's'}, forgot ${c.lapses}, ${when}`);
+    facts.push(`${w.off ? '' : `<span class="pill ${letterCls(l)}">${c.s === 2 ? pct100(r) + '% ' : ''}${l}</span>`}${DIRNAME[d]}: seen ${c.reps} time${c.reps === 1 ? '' : 's'}, forgot ${c.lapses}, ${when}${c.algo ? `. In AlgoApp: seen ${c.algo[4]} time${c.algo[4] === 1 ? '' : 's'}, forgot ${c.algo[5]}` : ''}`);
   }
   const past = logOf([w.id + ':he', w.id + ':en']);
   const log = past.length ? `<details class="tview"><summary>Past answers (${past.filter(e => e.g).length})</summary><table><thead><tr><th scope="col">When</th><th scope="col">Card</th><th scope="col">Answer</th><th scope="col">Time</th></tr></thead>
@@ -713,6 +740,27 @@ function restoreSheet() {
     <label class="field"><span>Paste the backup text</span><textarea id="r-text" rows="6"></textarea></label>
     <p id="r-err" class="tag" hidden></p>
     <button class="btn pri wide" data-act="restore-go">Restore</button></div>`);
+}
+let PLAN = null;
+const sheetTop = title => `<div class="top"><span>${title}</span><button class="link" style="color:var(--muted)" data-act="close-sheet">Close</button></div>`;
+function importSheet(p) {
+  PLAN = p;
+  const w = (n, one, many) => `<b>${n}</b> word${n === 1 ? ' ' + one : 's ' + many}`, later = p.n - p.due, facts = [];
+  if (p.n) facts.push(`${w(p.n, 'starts', 'start')} from your AlgoApp progress, as ${DIRNAME[p.dir]} cards`);
+  if (p.due) facts.push(`${w(p.due, 'is', 'are')} due now${later ? `, the other ${later} later` : ''}`);
+  if (p.kept) facts.push(`${w(p.kept, "you've already studied here stays as it is", "you've already studied here stay as they are")}`);
+  if (p.skipped) facts.push(`${w(p.skipped, "in the file can't be used", "in the file can't be used")}`);
+  openSheet(`${sheetTop('AlgoApp progress')}<div class="pbody">${p.n ? '' : '<p style="margin:0 0 12px">There is nothing new to add.</p>'}
+    <ul class="facts">${facts.map(f => `<li>${f}</li>`).join('')}</ul>
+    <div class="row">${p.n ? '<button class="btn pri" data-act="import-go">Add progress</button>' : ''}<button class="btn" data-act="close-sheet">${p.n ? 'Cancel' : 'Close'}</button></div></div>`);
+}
+function importGo() {
+  const p = PLAN; PLAN = null; if (!p) return;
+  Object.assign(D.cards, p.add); save(); render();
+  const done = `Added ${p.n} word${p.n === 1 ? '' : 's'}.`;
+  if (dirs().includes(p.dir)) { closeSheet(); toast(done); return; }
+  openSheet(`${sheetTop('Progress added')}<div class="pbody"><p style="margin:0 0 16px">${done} They are ${DIRNAME[p.dir]} cards, and you're studying ${DIRNAME[D.filters.dir]}, so you won't see them until you switch.</p>
+    <div class="row"><button class="btn pri" data-act="import-dir" data-id="${p.dir}">Study ${DIRNAME[p.dir]}</button><button class="btn" data-act="import-dir" data-id="both">Study both ways</button><button class="btn" data-act="close-sheet">Not now</button></div></div>`);
 }
 let toastT = null;
 function toast(msg) {
@@ -798,6 +846,9 @@ document.addEventListener('click', e => {
       } catch (x) { err.textContent = "That doesn't look like a backup from this app."; err.hidden = false; }
       break;
     }
+    case 'import': $('#s-import').click(); break;
+    case 'import-go': importGo(); break;
+    case 'import-dir': D.filters.dir = id; save(); closeSheet(); render(); toast('Switched to ' + (DIRNAME[id] || 'Both ways') + '.'); break;
     case 'reset-all':
       if (!ok) { confirmSheet('Reset everything', 'All your progress, past answers, streak and edits on this device will be wiped. Words you added are kept. This cannot be undone unless you have a backup.', 'reset-all'); break; }
       D.cards = {}; D.stats = {}; D.log = {}; D.edits = {}; save(); refreshWords(); closeSheet(); render(); toast('Progress reset.');
@@ -817,6 +868,11 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target, s = D.settings;
+  if (t.id === 's-import') {
+    const f = t.files && t.files[0]; if (!f) return;
+    f.text().then(x => importSheet(readProgress(x, Date.now()))).catch(() => toast("That isn't an AlgoApp progress file for this app.")).finally(() => { t.value = ''; });
+    return;
+  }
   if (['wcat', 'wstat', 'wgrade', 'wsort'].includes(t.id)) {
     if (t.id === 'wcat') wcat = t.value; else if (t.id === 'wstat') wstat = t.value; else if (t.id === 'wgrade') wgrade = t.value; else wsort = t.value;
     wlimit = 80; $('#wres').innerHTML = wordsResults(); return; // only the list, so the menu keeps its focus

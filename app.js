@@ -24,7 +24,7 @@ const clone = o => JSON.parse(JSON.stringify(o));
 let store = null;
 try { store = window.localStorage; store.setItem('_t', '1'); store.removeItem('_t'); } catch (e) { store = null; }
 const DEF = {
-  cards: {}, stats: {}, edits: {}, added: [], seen: null, arrived: [],
+  cards: {}, stats: {}, log: {}, edits: {}, added: [], seen: null, arrived: [],
   settings: {newPerDay: 10, dailyGoal: 10, vowels: 'always', translit: true, autoplay: true},
   filters: {cats: {}, srcs: {}, dir: 'he'}
 };
@@ -37,6 +37,12 @@ function load(src) {
     d.settings = Object.assign(clone(DEF.settings), v.settings || {});
     d.filters = Object.assign(clone(DEF.filters), v.filters || {});
   }
+  // Keep only log entries that make sense, so a damaged backup can't block a word from being studied.
+  const log = d.log && typeof d.log === 'object' ? d.log : {};
+  d.log = {};
+  for (const k of Object.keys(log)) { const ok = Array.isArray(log[k]) ? log[k].filter(e => Array.isArray(e) && e[0] > 0 && e[1] >= 0 && e[1] <= 4) : []; if (ok.length) d.log[k] = ok; }
+  // Progress from before the review log (12 Dec 2026) only kept each card's latest answer: start its log with that.
+  for (const k of Object.keys(d.cards)) { const c = d.cards[k]; if (!d.log[k] && c && c.last && c.lastG) d.log[k] = [[Math.floor(c.last / 1000), c.lastG]]; }
   return d;
 }
 let D = load();
@@ -46,7 +52,7 @@ function save() { try { store && store.setItem(KEY, JSON.stringify(D)); } catch 
 const sod = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const addDays = (t, n) => { const d = new Date(sod(t)); d.setDate(d.getDate() + n); return d.getTime(); };
 const ymd = t => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
-const today = () => (D.stats[ymd(Date.now())] = D.stats[ymd(Date.now())] || {new: 0, rev: 0, extra: 0});
+const today = now => { const k = ymd(now || Date.now()); return (D.stats[k] = D.stats[k] || {new: 0, rev: 0, extra: 0}); };
 function streak() {
   let n = 0, t = Date.now();
   if (!(D.stats[ymd(t)] || {}).rev) t = addDays(t, -1);
@@ -126,7 +132,9 @@ const PLAY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5v5h
 const playBtn = (id, which, sm) => `<button class="play${sm ? ' sm' : ''}" data-play="${esc(id)}" data-which="${which || 1}" aria-label="Play pronunciation">${PLAY_SVG}</button>`;
 
 /* ------------------------------------------------------------ scheduling */
-function nextState(prev, g, now) {
+// rnd (0 to 1) spreads out longer gaps a little. It is drawn once when the answer shows, so
+// working the state out again when a button is pressed gives the gap that was on the button.
+function nextState(prev, g, now, rnd) {
   const c = prev ? Object.assign({}, prev) : {s: 0, ef: 2.5, ivl: 0, step: 0, reps: 0, lapses: 0};
   const grad = ivl => { c.s = 2; c.ivl = ivl; c.step = 0; c.due = addDays(now, ivl); };
   if (c.s === 0 || c.s === 1) {
@@ -142,7 +150,7 @@ function nextState(prev, g, now) {
       else if (g === 3) iv = c.ivl * c.ef;
       else { iv = c.ivl * c.ef * 1.3; c.ef += 0.15; }
       iv = Math.max(c.ivl + 1, Math.round(iv));
-      if (iv > 3) iv = Math.round(iv * (0.95 + Math.random() * 0.1));
+      if (iv > 3) iv = Math.round(iv * (0.95 + rnd * 0.1));
       c.ivl = Math.min(365, iv); c.due = addDays(now, c.ivl);
     }
   } else {
@@ -176,7 +184,10 @@ function recall(c, now) {
   if (c.s === 2) return Math.pow(1 + FACTOR * t / Math.max(1, c.ivl), DECAY);
   return Math.min(0.49, Math.pow(1 + FACTOR * t / 0.1, DECAY));
 }
-const letter = r => r >= 0.9 ? 'A' : r >= 0.8 ? 'B' : r >= 0.7 ? 'C' : r >= 0.6 ? 'D' : r >= 0.5 ? 'E' : 'F';
+const pct100 = r => Math.round(r * 100);
+// The letter goes by the rounded percent, so what's on screen never says "90% B".
+const letter = r => { const p = pct100(r); return p >= 90 ? 'A' : p >= 80 ? 'B' : p >= 70 ? 'C' : p >= 60 ? 'D' : p >= 50 ? 'E' : 'F'; };
+const letterCls = l => l === 'A' || l === 'B' ? 'known' : l === 'C' || l === 'D' ? 'rev' : 'hard';
 const DUE = [['now', 'Now'], ['day', '<24hr'], ['week', '<1wk'], ['month', '<30d'], ['later', '30d+']];
 // Grade and due counts for a set of words, in the directions being studied.
 function summary(ws, now) {
@@ -194,8 +205,16 @@ function summary(ws, now) {
   return out;
 }
 const pctOf = (n, of) => of ? Math.round(n / of * 100) : 0;
-const gradeText = s => s.score == null ? 'Not started' : Math.round(s.score * 100) + '% ' + letter(s.score);
-const gradeCls = s => s.score == null ? 'off' : s.score >= 0.8 ? 'known' : s.score >= 0.6 ? 'rev' : 'hard';
+const gradeText = s => s.score == null ? 'Not started' : pct100(s.score) + '% ' + letter(s.score);
+const gradeCls = s => s.score == null ? 'off' : letterCls(letter(s.score));
+// One word's grade in the directions being studied; with both, the weaker one counts. Null if it's hidden or not started.
+function wordGrade(w, now) {
+  const cs = w.off ? [] : dirs().map(d => D.cards[w.id + ':' + d]).filter(Boolean);
+  if (!cs.length) return null;
+  const r = Math.min(...cs.map(c => recall(c, now)));
+  return {r, l: letter(r), gap: Math.min(...cs.map(c => c.ivl || 0))};
+}
+const gradeMark = g => g ? `<span class="gr ${letterCls(g.l)}" role="img" aria-label="Grade ${g.l}">${g.l}</span>` : '<span class="gr off" role="img" aria-label="No grade"></span>';
 
 /* ------------------------------------------------------------ study history */
 // D.stats keeps one entry per day: new (first answers), rev (all answers), extra,
@@ -237,6 +256,22 @@ function history(now) {
   h.perWeek = h.nWeeks ? Math.round(h.rev / h.nWeeks) : 0;
   return h;
 }
+// D.log keeps every study answer by card: [time in seconds, button 1 to 4, seconds taken].
+// Button 0 marks where a word's progress was reset. Seconds are missing on the one answer
+// carried over from before the log existed. Quick practice isn't logged: it never changes the schedule.
+const ANSWER = ['Progress reset', 'Again', 'Hard', 'Good', 'Easy'];
+const DIRNAME = {he: 'Hebrew first', en: 'English first'};
+function logOf(keys) {
+  const out = [];
+  for (const k of keys) for (const e of D.log[k] || []) out.push({k, dir: k.split(':')[1], t: e[0] * 1000, g: e[1], s: e[2]});
+  return out.reverse().sort((a, b) => b.t - a.t);
+}
+function whenText(t) {
+  const now = Date.now(), d = new Date(t), days = Math.round((sod(now) - sod(t)) / DAY);
+  const day = days === 0 ? 'Today' : days === 1 ? 'Yesterday' : shortDate(t) + (d.getFullYear() === new Date(now).getFullYear() ? '' : ' ' + d.getFullYear());
+  return day + ' ' + d.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
+}
+const tookText = s => s ? (s >= 60 ? '1m or more' : s + 's') : '';
 // Rough time for the cards waiting: a new word takes about three answers, a card being learned two.
 function estimate(nn, nl, nr) {
   const m = Math.ceil((nn * 3 + nl * 2 + nr * 1.1) * history(Date.now()).avgMs / MIN);
@@ -295,7 +330,8 @@ function reveal() {
   else {
     if (S.rev2) return;
     const now = Date.now(), c = D.cards[S.cur];
-    S.prev = [1, 2, 3, 4].map(g => nextState(c, g, now));
+    S.rnd = Math.random();
+    S.prev = [1, 2, 3, 4].map(g => nextState(c, g, now, S.rnd));
     S.rev2 = true;
   }
   const w = BY_ID.get(S.cur.split(':')[0]);
@@ -312,15 +348,16 @@ function grade(g) {
     nextCard(); return;
   }
   if (!S.rev2) return;
-  const k = S.cur, old = D.cards[k], t = today();
-  S.hist.push({k, old: old ? Object.assign({}, old) : null, t: Object.assign({}, t), learn: S.learn.slice(), rev: S.rev.slice(), neu: S.neu.slice(), n: S.n, done: S.done});
+  const now = Date.now(), k = S.cur, old = D.cards[k], t = today(now);
+  S.hist.push({k, old: old ? Object.assign({}, old) : null, day: ymd(now), t: Object.assign({}, t), learn: S.learn.slice(), rev: S.rev.slice(), neu: S.neu.slice(), n: S.n, done: S.done});
   if (S.hist.length > 30) S.hist.shift();
-  const c = S.prev[g - 1];
+  const c = nextState(old, g, now, S.rnd), ms = Math.min(MIN, Math.max(0, now - (S.shown || now)));
   D.cards[k] = c;
+  (D.log[k] = D.log[k] || []).push([Math.floor(now / 1000), g, Math.max(1, Math.round(ms / 1000))]);
   if (!old) t.new = (t.new || 0) + 1;
   t.rev = (t.rev || 0) + 1;
   t['a' + g] = (t['a' + g] || 0) + 1;
-  t.ms = (t.ms || 0) + Math.min(MIN, Math.max(0, Date.now() - (S.shown || Date.now())));
+  t.ms = (t.ms || 0) + ms;
   if (c.s === 1 || c.s === 3) S.learn.push(k);
   S.n++; S.done++;
   save(); nextCard();
@@ -329,7 +366,8 @@ function undo() {
   if (!S || S.mode !== 'srs' || !S.hist.length) return;
   const h = S.hist.pop();
   if (h.old) D.cards[h.k] = h.old; else delete D.cards[h.k];
-  D.stats[ymd(Date.now())] = h.t;
+  D.stats[h.day] = h.t;
+  const past = D.log[h.k]; if (past) { past.pop(); if (!past.length) delete D.log[h.k]; }
   S.learn = h.learn; S.rev = h.rev; S.neu = h.neu; S.n = h.n; S.done = h.done;
   S.cur = h.k; S.rev2 = false; S.shown = Date.now(); save(); reveal();
 }
@@ -389,8 +427,8 @@ function renderStudy() {
     if (!shown) acts = `<div class="acts one"><button class="grade show" data-act="reveal">Show answer</button></div>`;
     else if (S.mode === 'cram') acts = `<div class="acts two"><button class="grade again" data-grade="1"><b>Again</b></button><button class="grade good" data-grade="3"><b>Got it</b></button></div>`;
     else {
-      const names = ['Again', 'Hard', 'Good', 'Easy'], cls = ['again', '', 'good', ''];
-      acts = `<div class="acts">${S.prev.map((p, i) => `<button class="grade ${cls[i]}" data-grade="${i + 1}"><b>${names[i]}</b><small>${label(p, now)}</small></button>`).join('')}</div>`;
+      const cls = ['again', '', 'good', ''];
+      acts = `<div class="acts">${S.prev.map((p, i) => `<button class="grade ${cls[i]}" data-grade="${i + 1}"><b>${ANSWER[i + 1]}</b><small>${label(p, now)}</small></button>`).join('')}</div>`;
     }
     acts += `<p class="keys">${shown ? (S.mode === 'cram' ? '1 again · 3 or Space got it' : '1 again · 2 hard · 3 or Space good · 4 easy') : 'Space shows the answer'} · R replays audio</p>`;
   }
@@ -414,7 +452,7 @@ function doneHtml(now) {
 }
 
 /* ------------------------------------------------------------ views */
-let VIEW = 'study', wq = '', wcat = '', wstat = '', wlimit = 80;
+let VIEW = 'study', wq = '', wcat = '', wstat = '', wgrade = '', wsort = '', wlimit = 80, loglimit = 20;
 function route() {
   const h = (location.hash || '').replace('#', '');
   VIEW = ['study', 'words', 'stats', 'inbox', 'options'].includes(h) ? h : 'study';
@@ -471,18 +509,30 @@ function studyView() {
   </section>`;
 }
 
-function wordsView() {
+function wordsResults() {
   const q = bare(wq).toLowerCase().trim();
   let list = WORDS.filter(w => (!wcat || w.cat === wcat || (wcat === 'none' && !w.cat)) && (!wstat || status(w)[0] === wstat || (wstat === 'learn' && status(w)[0] === 'hard')));
   if (q) list = list.filter(w => bare(w.he).includes(q) || (w.pair && bare(w.pair.he).includes(q)) || w.en.toLowerCase().includes(q) || (w.tr || '').toLowerCase().includes(q));
-  const rows = list.slice(0, wlimit).map(w => { const [sc, sn] = status(w); return `<li><button class="wrow" data-word="${esc(w.id)}"><span class="en">${esc(w.en)}</span><span class="he" lang="he" dir="rtl">${esc(showHe(w.he))}</span><span class="mt"><span class="pill ${sc}">${sn}</span>${esc(CAT_NAME[w.cat] || 'No category')} · ${esc(w.src.map(s => SRC_NAME[s] || s).join(', '))}</span></button></li>`; }).join('');
-  return `<div class="head"><div><h1>Words</h1><p class="sub">${WORDS.length} words · ${WORDS.filter(w => status(w)[0] === 'known').length} known well</p></div>
+  const now = Date.now(), gr = new Map(list.map(w => [w.id, wordGrade(w, now)]));
+  if (wgrade) list = list.filter(w => { const g = gr.get(w.id); return g && g.l === wgrade; });
+  if (wsort) {
+    // By grade, then by how long the gap between reviews has grown. Words without a grade go last either way.
+    const up = wsort === 'weak' ? 1 : -1;
+    list.sort((a, b) => { const x = gr.get(a.id), y = gr.get(b.id); return !x || !y ? (x ? -1 : y ? 1 : 0) : up * (pct100(x.r) - pct100(y.r) || x.gap - y.gap); });
+  }
+  const rows = list.slice(0, wlimit).map(w => { const [sc, sn] = status(w); return `<li><button class="wrow graded" data-word="${esc(w.id)}">${gradeMark(gr.get(w.id))}<span class="en">${esc(w.en)}</span><span class="he" lang="he" dir="rtl">${esc(showHe(w.he))}</span><span class="mt"><span class="pill ${sc}">${sn}</span>${esc(CAT_NAME[w.cat] || 'No category')} · ${esc(w.src.map(s => SRC_NAME[s] || s).join(', '))}</span></button></li>`; }).join('');
+  return `<div class="card">${list.length ? `<ul class="list" id="wlist">${rows}</ul>` : '<div class="empty">No words match.</div>'}</div>
+  ${list.length > wlimit ? `<button class="btn more" data-act="more-rows">Show ${Math.min(80, list.length - wlimit)} more of ${list.length - wlimit}</button>` : ''}`;
+}
+function wordsView() {
+  return `<div class="head"><div><h1>Words</h1><p class="sub">${WORDS.length} words · ${WORDS.filter(w => status(w)[0] === 'known').length} known well${{en: ' · English first grades', both: ' · grades for both ways'}[D.filters.dir] || ''}</p></div>
     <button class="btn pri small" data-act="add">+ Add a word</button></div>
   <div class="search"><input type="search" id="wq" placeholder="Search Hebrew or English" value="${esc(wq)}" aria-label="Search words" autocomplete="off">
     <div class="filters2"><select id="wcat" aria-label="Category"><option value="">All categories</option>${CATS.map(c => `<option value="${c.id}"${wcat === c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}<option value="none"${wcat === 'none' ? ' selected' : ''}>No category</option></select>
-    <select id="wstat" aria-label="Progress"><option value="">Any progress</option>${[['new', 'New'], ['learn', 'Learning'], ['hard', 'Hard'], ['rev', 'Reviewing'], ['known', 'Known'], ['off', 'Hidden']].map(([k, n]) => `<option value="${k}"${wstat === k ? ' selected' : ''}>${n}</option>`).join('')}</select></div></div>
-  <div class="card">${list.length ? `<ul class="list" id="wlist">${rows}</ul>` : '<div class="empty">No words match.</div>'}</div>
-  ${list.length > wlimit ? `<button class="btn more" data-act="more-rows">Show ${Math.min(80, list.length - wlimit)} more of ${list.length - wlimit}</button>` : ''}`;
+    <select id="wstat" aria-label="Progress"><option value="">Any progress</option>${[['new', 'New'], ['learn', 'Learning'], ['hard', 'Hard'], ['rev', 'Reviewing'], ['known', 'Known'], ['off', 'Hidden']].map(([k, n]) => `<option value="${k}"${wstat === k ? ' selected' : ''}>${n}</option>`).join('')}</select>
+    <select id="wgrade" aria-label="Grade"><option value="">Any grade</option>${GRADES.slice().reverse().map(l => `<option value="${l}"${wgrade === l ? ' selected' : ''}>Grade ${l}</option>`).join('')}</select>
+    <select id="wsort" aria-label="Order">${[['', 'Usual order'], ['weak', 'Weakest first'], ['strong', 'Strongest first']].map(([k, n]) => `<option value="${k}"${wsort === k ? ' selected' : ''}>${n}</option>`).join('')}</select></div></div>
+  <div id="wres">${wordsResults()}</div>`;
 }
 
 function inboxView() {
@@ -537,14 +587,14 @@ function statsView() {
 
   const overview = `<div class="card"><div class="top"><span>All your words</span><span class="tag">${esc(mode)}</span></div><div class="pbody"><div class="tiles">
     ${tile('Words', fmtFull(all.length))}${tile('Cards started', fmtFull(s.started), 'of ' + fmtFull(s.cards))}
-    ${tile('Due now', fmtFull(s.due.now))}${tile('Overall grade', s.score == null ? 'None yet' : Math.round(s.score * 100) + '% ' + letter(s.score))}</div></div></div>`;
+    ${tile('Due now', fmtFull(s.due.now))}${tile('Overall grade', s.score == null ? 'None yet' : gradeText(s))}</div></div></div>`;
 
   const ok = h.a[2] + h.a[3];
   const answers = `<section class="card"><div class="top"><span>How you answered</span></div><div class="pbody">
     <div class="tiles">${tile('Reviews', fmtFull(h.rev))}${tile('Time spent', h.timed ? fmtDur(h.ms) : 'Not yet')}
     ${tile('Success rate', h.timed ? pctOf(ok, h.timed) + '%' : 'Not yet', 'Good or Easy')}${tile('Average per card', h.timed ? fmtDur(h.avgMs) : 'Not yet')}</div>
-    ${h.timed ? colChart('Answers by button', ['Again', 'Hard', 'Good', 'Easy'].map((n, i) => ({label: n, value: h.a[i], cls: i ? '' : 'hot', tip: `answered ${n} (${pctOf(h.a[i], h.timed)}%)`}))) : ''}
-    <p class="cnote">${h.timed ? (h.timed < h.rev ? `Answers and time are counted from ${shortDate(h.timedFrom)}. Before that the app only kept how many cards you did each day.` : 'Success rate counts Good and Easy as remembered.') : 'Your answers and time show up here after your next study session.'}</p></div></section>`;
+    ${h.timed ? colChart('Answers by button', ANSWER.slice(1).map((n, i) => ({label: n, value: h.a[i], cls: i ? '' : 'hot', tip: `answered ${n} (${pctOf(h.a[i], h.timed)}%)`}))) : ''}
+    <p class="cnote">${h.timed ? (h.timed < h.rev ? `Answers and time are counted from ${shortDate(h.timedFrom)}. Before that the app only kept daily totals and each card's latest answer.` : 'Success rate counts Good and Easy as remembered.') : 'Your answers and time show up here after your next study session.'}</p></div></section>`;
 
   const wk = h.weeks, cur = wk[wk.length - 1], best = Math.max(...wk.map(w => w.rev));
   const weekly = `<section class="card"><div class="top"><span>Reviews by week</span><span class="tag">Goal ${fmtFull(goal * 7)} a week</span></div><div class="pbody">
@@ -567,12 +617,18 @@ function statsView() {
   const part = (n, of, cls) => n ? `<i class="${cls}" style="flex:${n} 1 0"></i>` : '';
   const cats = `<section class="card"><div class="top"><span>By category</span></div>
     <div class="legend in"><span><i style="background:var(--bar)"></i>Not due yet</span><span><i style="background:var(--barhot)"></i>Due now</span><span><i style="background:var(--barnew)"></i>New</span></div>
-    <ul class="list">${rows.map(g => { const x = g.s, later = x.started - x.due.now; return `<li class="crow"><div><span>${esc(g.name)}</span><small>${g.ws.length} words · ${x.due.now ? fmtFull(x.due.now) + ' due now' : 'nothing due'}</small></div>
+    <ul class="list">${rows.map(g => { const x = g.s, later = x.started - x.due.now; return `<li class="crow"><div><span>${esc(g.name)}</span><small>${g.ws.length} word${g.ws.length === 1 ? '' : 's'} · ${x.due.now ? fmtFull(x.due.now) + ' due now' : 'nothing due'}</small></div>
       <span class="pill ${gradeCls(x)}">${esc(gradeText(x))}</span>
       <div class="mini" role="img" aria-label="${esc(`${later} not due yet, ${x.due.now} due now, ${x.neu} new`)}">${part(later, x.cards, 'k')}${part(x.due.now, x.cards, 'hot')}${part(x.neu, x.cards, 'neu')}</div></li>`; }).join('')}</ul></section>`;
 
+  const recent = logOf(Object.keys(D.log).filter(k => BY_ID.has(k.split(':')[0]))).filter(e => e.g);
+  const answersLog = `<section class="card"><div class="top"><span>Recent answers</span>${recent.length ? `<span class="tag">${fmtFull(recent.length)} saved</span>` : ''}</div>
+    ${recent.length ? `<ul class="list">${recent.slice(0, loglimit).map(e => { const w = BY_ID.get(e.k.split(':')[0]); return `<li><button class="wrow" data-word="${esc(w.id)}"><span class="en">${esc(w.en)}</span><span class="he" lang="he" dir="rtl">${esc(showHe(w.he))}</span><span class="mt"><span class="pill ${e.g === 1 ? 'hard' : ''}">${ANSWER[e.g]}</span>${esc([whenText(e.t), DIRNAME[e.dir], tookText(e.s)].filter(Boolean).join(' · '))}</span></button></li>`; }).join('')}</ul>` : ''}
+    <div class="pbody">${recent.length > loglimit ? `<button class="btn wide" data-act="more-log">Show ${Math.min(50, recent.length - loglimit)} more</button>` : ''}
+    <p class="cnote">${recent.length ? "Every answer you give while studying is saved here. Quick practice isn't, because it doesn't change your schedule." + (recent.length < h.rev ? " From before this list existed there's only each card's latest answer." : '') : 'Your answers show up here after your next study session.'}</p></div></section>`;
+
   return `<div class="head"><div><h1>Stats</h1><p class="sub">${h.first == null ? 'Nothing studied yet' : `Studying since ${new Date(h.first).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric'})}`}</p></div></div>
-  ${overview}${answers}${weekly}${momentum}${cats}`;
+  ${overview}${answers}${weekly}${momentum}${cats}${answersLog}`;
 }
 
 function settingsView() {
@@ -594,7 +650,7 @@ function settingsView() {
     <div class="row"><button class="btn" data-act="copy-backup">Copy backup</button><button class="btn" data-act="restore">Restore from backup</button></div>
   </div></section>
   <section class="card"><div class="top"><span>About your words</span></div><div class="pbody">
-    <ul class="facts">${bySrc.map(([n, c]) => `<li>${esc(n)}: ${c} words</li>`).join('')}<li>Word list updated ${esc(window.HEBREW_BUILT || '')}</li><li>Voice: Carmit (Apple), until better voices are added</li></ul>
+    <ul class="facts">${bySrc.map(([n, c]) => `<li>${esc(n)}: ${c} word${c === 1 ? '' : 's'}</li>`).join('')}<li>Word list updated ${esc(window.HEBREW_BUILT || '')}</li><li>Voice: Carmit (Apple), until better voices are added</li></ul>
     <button class="btn danger" data-act="reset-all">Reset all progress</button>
   </div></section>`;
 }
@@ -612,15 +668,23 @@ function wordSheet(id) {
   if (w.inf) facts.push(`Infinitive: <span class="he" lang="he" dir="rtl">${esc(w.inf.he)}</span> ${sayHtml(w.inf.tr)}`);
   if (w.pl) facts.push(`Plural: <span class="he" lang="he" dir="rtl">${esc(w.pl)}</span>`);
   facts.push('From: ' + esc(w.src.map(s => SRC_NAME[s] || s).join(', ')));
+  const now = Date.now();
+  let lost = 0;
   for (const d of ['he', 'en']) {
-    const c = D.cards[w.id + ':' + d]; if (!c) continue;
-    const when = c.due <= Date.now() ? 'due now' : c.s === 2 ? 'next on ' + new Date(c.due).toLocaleDateString('en-GB', {day: 'numeric', month: 'short'}) : 'still learning';
-    facts.push(`${d === 'he' ? 'Hebrew → English' : 'English → Hebrew'}: seen ${c.reps} time${c.reps === 1 ? '' : 's'}, forgot ${c.lapses}, ${when}`);
+    const k = w.id + ':' + d, c = D.cards[k]; if (!c) continue;
+    const r = recall(c, now), l = letter(r), L = D.log[k] || [], kept = L.length - 1 - L.map(e => e[1]).lastIndexOf(0); // answers since the last reset
+    lost += Math.max(0, c.reps - kept);
+    const when = c.due <= now ? 'due now' : c.s === 2 ? 'next on ' + shortDate(c.due) : 'still learning';
+    facts.push(`${w.off ? '' : `<span class="pill ${letterCls(l)}">${c.s === 2 ? pct100(r) + '% ' : ''}${l}</span>`}${DIRNAME[d]}: seen ${c.reps} time${c.reps === 1 ? '' : 's'}, forgot ${c.lapses}, ${when}`);
   }
+  const past = logOf([w.id + ':he', w.id + ':en']);
+  const log = past.length ? `<details class="tview"><summary>Past answers (${past.filter(e => e.g).length})</summary><table><thead><tr><th scope="col">When</th><th scope="col">Card</th><th scope="col">Answer</th><th scope="col">Time</th></tr></thead>
+    <tbody>${past.map(e => `<tr><td>${esc(whenText(e.t))}</td><td>${DIRNAME[e.dir]}</td><td>${ANSWER[e.g]}</td><td>${tookText(e.s)}</td></tr>`).join('')}</tbody></table>
+    ${lost ? `<p class="cnote">${lost} earlier answer${lost === 1 ? " wasn't" : "s weren't"} saved one by one.</p>` : ''}</details>` : '';
   const mine = w.src.includes('mine') || w.src.includes('inbox');
   openSheet(`<div class="top"><span>${esc(CAT_NAME[w.cat] || 'Word')}</span><button class="link" style="color:var(--muted)" data-act="close-sheet">Close</button></div><div class="pbody">
     <div class="prow"><span class="he" lang="he" dir="rtl">${esc(w.he)}</span>${playBtn(w.id, 1)}</div>
-    <ul class="facts">${facts.map(f => `<li>${f}</li>`).join('')}</ul>
+    <ul class="facts">${facts.map(f => `<li>${f}</li>`).join('')}</ul>${log}
     <label class="field"><span>English</span><input type="text" id="e-en" value="${esc(w.en)}"></label>
     <label class="field"><span>Pronunciation</span><input type="text" id="e-tr" value="${esc(w.tr || '')}" placeholder="e.g. sha-LOM, stressed syllable in capitals"></label>
     <label class="field"><span>Category</span>${catSelect('e-cat', w.cat)}</label>
@@ -679,6 +743,7 @@ document.addEventListener('click', e => {
     case 'allcats': D.filters.cats = {}; save(); render(); break;
     case 'nocats': for (const c of CATS) D.filters.cats[c.id] = false; D.filters.cats.none = false; save(); render(); break;
     case 'more-rows': wlimit += 80; render(); break;
+    case 'more-log': loglimit += 50; render(); break;
     case 'add': addSheet(); break;
     case 'close-sheet': closeSheet(); break;
     case 'add-save': {
@@ -707,12 +772,13 @@ document.addEventListener('click', e => {
       break;
     }
     case 'reset-word':
-      if (!ok) { confirmSheet('Reset progress', 'This word will start again as a new word.', 'reset-word', id); break; }
-      delete D.cards[id + ':he']; delete D.cards[id + ':en']; save(); closeSheet(); render(); toast('Progress reset.');
+      if (!ok) { confirmSheet('Reset progress', 'This word will start again as a new word. Its past answers stay in the list.', 'reset-word', id); break; }
+      for (const k of [id + ':he', id + ':en']) if (D.cards[k]) { delete D.cards[k]; (D.log[k] = D.log[k] || []).push([Math.floor(Date.now() / 1000), 0]); }
+      save(); closeSheet(); render(); toast('Progress reset.');
       break;
     case 'delete-word':
       if (!ok) { confirmSheet('Delete word', 'This removes the word and its progress from this device.', 'delete-word', id); break; }
-      D.added = D.added.filter(w => w.id !== id); delete D.cards[id + ':he']; delete D.cards[id + ':en']; D.arrived = D.arrived.filter(x => x !== id);
+      D.added = D.added.filter(w => w.id !== id); for (const k of [id + ':he', id + ':en']) { delete D.cards[k]; delete D.log[k]; } D.arrived = D.arrived.filter(x => x !== id);
       save(); refreshWords(); closeSheet(); render(); toast('Deleted.');
       break;
     case 'clear-arrived': D.arrived = []; save(); render(); break;
@@ -733,8 +799,8 @@ document.addEventListener('click', e => {
       break;
     }
     case 'reset-all':
-      if (!ok) { confirmSheet('Reset everything', 'All your progress, streak and edits on this device will be wiped. Words you added are kept. This cannot be undone unless you have a backup.', 'reset-all'); break; }
-      D.cards = {}; D.stats = {}; D.edits = {}; save(); refreshWords(); closeSheet(); render(); toast('Progress reset.');
+      if (!ok) { confirmSheet('Reset everything', 'All your progress, past answers, streak and edits on this device will be wiped. Words you added are kept. This cannot be undone unless you have a backup.', 'reset-all'); break; }
+      D.cards = {}; D.stats = {}; D.log = {}; D.edits = {}; save(); refreshWords(); closeSheet(); render(); toast('Progress reset.');
       break;
   }
 });
@@ -751,8 +817,10 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target, s = D.settings;
-  if (t.id === 'wcat') { wcat = t.value; wlimit = 80; render(); return; }
-  if (t.id === 'wstat') { wstat = t.value; wlimit = 80; render(); return; }
+  if (['wcat', 'wstat', 'wgrade', 'wsort'].includes(t.id)) {
+    if (t.id === 'wcat') wcat = t.value; else if (t.id === 'wstat') wstat = t.value; else if (t.id === 'wgrade') wgrade = t.value; else wsort = t.value;
+    wlimit = 80; $('#wres').innerHTML = wordsResults(); return; // only the list, so the menu keeps its focus
+  }
   if (t.id === 's-new') s.newPerDay = +t.value;
   else if (t.id === 's-goal') s.dailyGoal = +t.value;
   else if (t.id === 's-vow') s.vowels = t.value;

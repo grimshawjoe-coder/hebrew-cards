@@ -95,12 +95,30 @@ section{margin-top:28px}
 .g{font-weight:600}.g.m{color:var(--m)}.g.f{color:var(--f)}
 .note{font-size:15px;color:var(--muted);margin-top:10px;max-width:32em}
 .srcs{font-size:13px;color:var(--muted);margin-top:12px}
+/* all forms of the word, under the answer: read, not tested */
+.forms{width:100%;max-width:26em;margin:18px auto 0}
+.forms-h{font-size:13px;color:var(--muted);margin-bottom:6px;letter-spacing:.02em}
+.forms table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px;color:var(--muted)}
+.forms th{font-weight:500;text-align:start;padding:6px 4px;vertical-align:middle}
+.forms thead th{text-align:center}
+.forms tbody th{width:6.5em}
+.forms td{text-align:center;padding:8px 4px;vertical-align:top}
+.forms td .he{font-size:21px;color:var(--cardink)}
+.forms td small{display:block;font-size:13px;line-height:1.3}
+.forms td small b{color:var(--cardink);font-weight:600}
+.forms td.own .he{font-weight:700}
+.forms td.own{box-shadow:inset 0 -2px 0 var(--rule)}
+.forms td.none{color:var(--line)}
+.forms .play.sm{margin-inline-start:4px;vertical-align:middle}
+.facts .forms{margin:4px 0 0;max-width:none}
 .play{width:44px;height:44px;border-radius:50%;border:1.5px solid var(--line);background:var(--card);color:var(--m);display:inline-grid;place-items:center;flex:none}
 .play svg{width:20px;height:20px;fill:currentColor}
 .play.sm{width:36px;height:36px}.play.sm svg{width:16px;height:16px}
 .acts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:14px}
 .acts.two{grid-template-columns:repeat(2,minmax(0,1fr))}
 .acts.one{grid-template-columns:1fr}
+/* keep the answer buttons in reach when a long answer (the forms table) scrolls */
+.sw>.acts{position:sticky;bottom:0;background:var(--bg);padding:10px 0 max(10px,env(safe-area-inset-bottom));margin-top:4px;z-index:1}
 .grade{min-height:60px;border-radius:12px;border:2px solid rgba(255,255,255,.55);background:none;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.2;padding:4px}
 .grade b{font-size:16px;font-weight:500}
 .grade small{font-size:13px;opacity:.8;font-variant-numeric:tabular-nums}
@@ -116,7 +134,7 @@ section{margin-top:28px}
 /* word list */
 .search{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-bottom:12px}
 .filters2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
-input[type=search],input[type=text],select,textarea{width:100%;min-height:46px;border-radius:12px;border:1.5px solid rgba(255,255,255,.35);background:var(--chip);color:#fff;padding:10px 14px;font-size:16px}
+input[type=search],input[type=text],input[type=email],input[type=password],select,textarea{width:100%;min-height:46px;border-radius:12px;border:1.5px solid rgba(255,255,255,.35);background:var(--chip);color:#fff;padding:10px 14px;font-size:16px}
 select option{color:#152238}
 input::placeholder,textarea::placeholder{color:var(--soft)}
 .card input,.card select,.card textarea{background:var(--field);color:var(--cardink);border-color:var(--line)}

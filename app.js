@@ -25,6 +25,7 @@ let store = null;
 try { store = window.localStorage; store.setItem('_t', '1'); store.removeItem('_t'); } catch (e) { store = null; }
 const DEF = {
   cards: {}, stats: {}, log: {}, edits: {}, added: [], seen: null, arrived: [],
+  gone: {}, setAt: 0, wipedAt: 0, // for sync: words deleted (id: when), when settings last changed, when progress was last reset
   settings: {newPerDay: 10, dailyGoal: 10, vowels: 'always', translit: true, autoplay: true},
   filters: {cats: {}, srcs: {}, dir: 'he'}
 };
@@ -47,7 +48,10 @@ function load(src) {
   return d;
 }
 let D = load();
-function save() { try { store && store.setItem(KEY, JSON.stringify(D)); } catch (e) { toast('Could not save on this device.'); } }
+function saveHere() { try { store && store.setItem(KEY, JSON.stringify(D)); } catch (e) { toast('Could not save on this device.'); } }
+function save() { saveHere(); if (sync) sync.soon(); }
+// Sync between devices (sync.js). Off until you sign in, in Settings.
+let sync = null;
 
 /* ------------------------------------------------------------ dates */
 const sod = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
@@ -404,13 +408,34 @@ function cardFront(w, dir) {
   if (w.pair && w.pair.label === 'To a woman') hint += (hint ? ' · ' : '') + 'to a man';
   return `<div class="en big">${esc(w.en)}</div>${hint ? `<div class="hint">${esc(hint)}</div>` : ''}`;
 }
+/* All forms of a word (masculine/feminine, singular/plural), shown under the answer.
+   Only the card's own word is tested; the table is there to read. w.forms is
+   {ms, fs, mp, fp}, each [Hebrew, pronunciation], made by tools/build_words.py. */
+const FORM_ROWS = [['m', 'Masculine'], ['f', 'Feminine']], FORM_COLS = [['s', 'Singular'], ['p', 'Plural']];
+// Compared with vowels: יָפֶה (m.) and יָפָה (f.) are spelled the same without them.
+const inForms = (w, he) => !!(w.forms && Object.values(w.forms).some(f => f[0] === he));
+function formsHtml(w, withSay) {
+  const F = w.forms;
+  if (!F) return '';
+  const rows = FORM_ROWS.filter(([r]) => F[r + 's'] || F[r + 'p']);
+  const cols = FORM_COLS.filter(([c]) => F['m' + c] || F['f' + c]);
+  const cell = (f) => {
+    if (!f) return '<td class="none">·</td>';
+    const own = f[0] === w.he, pair = !own && w.pair && f[0] === w.pair.he;
+    return `<td${own ? ' class="own"' : ''}><span class="he" lang="he" dir="rtl">${esc(showHe(f[0]))}</span>${pair ? playBtn(w.id, 2, 1) : ''}${withSay && f[1] ? `<small>${sayHtml(f[1])}</small>` : ''}</td>`;
+  };
+  return `<div class="forms"><div class="forms-h">All forms</div><table>
+    ${cols.length > 1 ? `<thead><tr><td></td>${cols.map(([, n]) => `<th scope="col">${n}</th>`).join('')}</tr></thead>` : ''}
+    <tbody>${rows.map(([r, n]) => `<tr><th scope="row">${cols.length > 1 ? n : `${n} ${cols[0][1].toLowerCase()}`}</th>${cols.map(([c]) => cell(F[r + c])).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
 function cardBack(w, dir) {
   const g = w.g === 'm' ? '<span class="g m">Masculine</span>' : w.g === 'f' ? '<span class="g f">Feminine</span>' : '';
   const meta = [];
   if (g) meta.push(g);
-  if (w.pair) meta.push(`<span>${esc(w.pair.label)}: <span class="he" lang="he" dir="rtl">${esc(showHe(w.pair.he))}</span> ${D.settings.translit ? sayHtml(w.pair.tr) : ''} ${playBtn(w.id, 2, 1)}</span>`);
+  // With a forms table, the feminine and plural are in the table instead.
+  if (w.pair && !inForms(w, w.pair.he)) meta.push(`<span>${esc(w.pair.label)}: <span class="he" lang="he" dir="rtl">${esc(showHe(w.pair.he))}</span> ${D.settings.translit ? sayHtml(w.pair.tr) : ''} ${playBtn(w.id, 2, 1)}</span>`);
   if (w.inf) meta.push(`<span>Infinitive: <span class="he" lang="he" dir="rtl">${esc(showHe(w.inf.he))}</span> ${D.settings.translit ? sayHtml(w.inf.tr) : ''}</span>`);
-  if (w.pl) meta.push(`<span>Plural: <span class="he" lang="he" dir="rtl">${esc(showHe(w.pl))}</span></span>`);
+  if (w.pl && !w.forms) meta.push(`<span>Plural: <span class="he" lang="he" dir="rtl">${esc(showHe(w.pl))}</span></span>`);
   const pairEn = w.pair && w.pair.en && w.pair.en !== w.en && w.pair.label === 'Feminine' ? ` <span class="hint">(f. ${esc(w.pair.en)})</span>` : '';
   return `<hr class="divider"><div class="reveal">
     ${dir === 'en' ? `<div class="ahe"><span class="he" lang="he" dir="rtl">${esc(showHe(w.he))}</span>${playBtn(w.id, 1)}</div>` : ''}
@@ -418,6 +443,7 @@ function cardBack(w, dir) {
     ${dir === 'he' ? `<div class="ans">${esc(w.en)}${pairEn}</div>` : ''}
     ${meta.length ? `<div class="meta">${meta.join('')}</div>` : ''}
     ${w.note ? `<div class="note">${esc(w.note)}</div>` : ''}
+    ${formsHtml(w, D.settings.translit)}
     <div class="srcs">${esc(w.src.map(s => SRC_NAME[s] || s).join(' · '))}</div></div>`;
 }
 const X_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
@@ -668,8 +694,9 @@ function settingsView() {
     <label class="toggle"><span>Show pronunciation<small>Stressed syllable in bold.</small></span><input type="checkbox" id="s-tr"${s.translit ? ' checked' : ''}></label>
     <label class="toggle"><span>Play the word when the answer shows</span><input type="checkbox" id="s-au"${s.autoplay ? ' checked' : ''}></label>
   </div></div>
+  ${syncCard()}
   <section class="card"><div class="top"><span>Backup</span></div><div class="pbody">
-    <p style="margin:0 0 12px;color:var(--muted)">Your progress lives on this device until the shared word list is set up. Copy a backup now and then, and paste it here to restore.</p>
+    <p style="margin:0 0 12px;color:var(--muted)">Your progress is saved on this device${sync && sync.status().signedIn ? ', and online while sync is on' : ''}. Copy a backup now and then, and paste it here to restore.${sync && sync.status().signedIn ? ' A restored backup is combined with your synced progress, not swapped for it.' : ''}</p>
     <div class="row"><button class="btn" data-act="copy-backup">Copy backup</button><button class="btn" data-act="restore">Restore from backup</button></div>
   </div></section>
   <section class="card"><div class="top"><span>AlgoApp progress</span></div><div class="pbody">
@@ -682,6 +709,31 @@ function settingsView() {
   </div></section>`;
 }
 
+function syncWhen(t) {
+  const d = new Date(t), time = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  return ymd(t) === ymd(Date.now()) ? 'at ' + time : 'on ' + d.toLocaleDateString('en-GB', {day: 'numeric', month: 'long'}) + ' at ' + time;
+}
+function syncCard() {
+  if (!sync) return '';
+  const s = sync.status(), err = `<p id="y-err" class="tag"${s.error ? '' : ' hidden'}>${esc(s.error)}</p>`;
+  let body;
+  if (s.signedIn) {
+    body = `<p style="margin:0 0 12px;color:var(--muted)">Signed in as <b>${esc(s.email)}</b>. Your progress, the words you've added and your settings are the same on every device you sign in on. ${s.busy ? 'Syncing now.' : s.last ? 'Last synced ' + syncWhen(s.last) + '.' : ''}</p>${err}
+    <div class="row"><button class="btn" data-act="sync-now"${s.busy ? ' disabled' : ''}>Sync now</button><button class="btn" data-act="sync-out">Sign out</button></div>`;
+  } else {
+    body = `<p style="margin:0 0 12px;color:var(--muted)">Sign in to keep your progress the same on your phone, the home screen app and your laptop. Everything on this device is kept and combined with what's online. The first time, tap Create account.</p>
+    <label class="field"><span>Email</span><input type="email" id="y-email" autocomplete="username" placeholder="you@example.com"></label>
+    <label class="field"><span>Password</span><input type="password" id="y-pass" autocomplete="current-password" placeholder="At least 8 characters"></label>${err}
+    <div class="row"><button class="btn pri" data-act="sync-in">Sign in</button><button class="btn" data-act="sync-new">Create account</button></div>`;
+  }
+  return `<section class="card" id="sync-card"><div class="top"><span>Sync between devices</span>${s.signedIn ? '<span class="tag">On</span>' : ''}</div><div class="pbody">${body}</div></section>`;
+}
+function syncError(msg) { const e = $('#y-err'); if (e) { e.textContent = msg; e.hidden = false; } }
+function syncChanged() {
+  const card = $('#sync-card'), a = document.activeElement;
+  if (card && !(a && card.contains(a) && a.tagName === 'INPUT')) card.outerHTML = syncCard();
+}
+
 /* ------------------------------------------------------------ sheets */
 function openSheet(html) { const s = $('#sheet'); s.innerHTML = `<div class="card panel" role="dialog" aria-modal="true">${html}</div>`; s.hidden = false; const f = s.querySelector('input,select,textarea,button'); if (f) f.focus({preventScroll: true}); }
 function closeSheet() { $('#sheet').hidden = true; $('#sheet').innerHTML = ''; }
@@ -691,9 +743,10 @@ function wordSheet(id) {
   const w = BY_ID.get(id); if (!w) return;
   const facts = [];
   if (w.g) facts.push(w.g === 'm' ? 'Masculine' : 'Feminine');
-  if (w.pair) facts.push(`${esc(w.pair.label)}: <span class="he" lang="he" dir="rtl">${esc(w.pair.he)}</span> ${sayHtml(w.pair.tr)} ${playBtn(w.id, 2, 1)}`);
+  if (w.pair && !inForms(w, w.pair.he)) facts.push(`${esc(w.pair.label)}: <span class="he" lang="he" dir="rtl">${esc(w.pair.he)}</span> ${sayHtml(w.pair.tr)} ${playBtn(w.id, 2, 1)}`);
   if (w.inf) facts.push(`Infinitive: <span class="he" lang="he" dir="rtl">${esc(w.inf.he)}</span> ${sayHtml(w.inf.tr)}`);
-  if (w.pl) facts.push(`Plural: <span class="he" lang="he" dir="rtl">${esc(w.pl)}</span>`);
+  if (w.pl && !w.forms) facts.push(`Plural: <span class="he" lang="he" dir="rtl">${esc(w.pl)}</span>`);
+  if (w.forms) facts.push(formsHtml(w, true));
   facts.push('From: ' + esc(w.src.map(s => SRC_NAME[s] || s).join(', ')));
   const now = Date.now();
   let lost = 0;
@@ -801,12 +854,12 @@ document.addEventListener('click', e => {
       if (!/[א-ת]/.test(he)) { err.textContent = 'The Hebrew box needs Hebrew letters.'; err.hidden = false; return; }
       const dup = WORDS.find(w => bare(w.he) === bare(he));
       if (dup && !b.dataset.force) { err.textContent = `You already have ${dup.he} (${dup.en}). Tap Add word again to add it anyway.`; err.hidden = false; b.dataset.force = '1'; return; }
-      D.added.push({id: 'u' + Date.now().toString(36), he, en, tr: val('a-tr'), cat: val('a-cat'), g: val('a-g'), pos: '', note: val('a-note'), src: ['mine']});
+      D.added.push({id: 'u' + Date.now().toString(36), he, en, tr: val('a-tr'), cat: val('a-cat'), g: val('a-g'), pos: '', note: val('a-note'), src: ['mine'], at: Date.now()});
       save(); refreshWords(); closeSheet(); render(); toast('Added. It will come up as a new word.');
       break;
     }
     case 'save-word': {
-      const ed = Object.assign({}, D.edits[id] || {}, {en: val('e-en') || BY_ID.get(id).en, tr: val('e-tr'), cat: val('e-cat'), note: val('e-note')});
+      const ed = Object.assign({}, D.edits[id] || {}, {en: val('e-en') || BY_ID.get(id).en, tr: val('e-tr'), cat: val('e-cat'), note: val('e-note'), at: Date.now()});
       const ai = D.added.findIndex(w => w.id === id);
       if (ai >= 0) Object.assign(D.added[ai], ed); else D.edits[id] = ed;
       save(); refreshWords(); closeSheet(); render(); toast('Saved.');
@@ -815,7 +868,7 @@ document.addEventListener('click', e => {
     case 'toggle-off': {
       const w = BY_ID.get(id), off = !w.off;
       const ai = D.added.findIndex(x => x.id === id);
-      if (ai >= 0) D.added[ai].off = off; else D.edits[id] = Object.assign({}, D.edits[id] || {}, {off});
+      if (ai >= 0) Object.assign(D.added[ai], {off, at: Date.now()}); else D.edits[id] = Object.assign({}, D.edits[id] || {}, {off, at: Date.now()});
       save(); refreshWords(); closeSheet(); render(); toast(off ? 'Hidden from study.' : 'Back in study.');
       break;
     }
@@ -826,10 +879,29 @@ document.addEventListener('click', e => {
       break;
     case 'delete-word':
       if (!ok) { confirmSheet('Delete word', 'This removes the word and its progress from this device.', 'delete-word', id); break; }
-      D.added = D.added.filter(w => w.id !== id); for (const k of [id + ':he', id + ':en']) { delete D.cards[k]; delete D.log[k]; } D.arrived = D.arrived.filter(x => x !== id);
+      D.gone[id] = Date.now(); D.added = D.added.filter(w => w.id !== id); for (const k of [id + ':he', id + ':en']) { delete D.cards[k]; delete D.log[k]; } D.arrived = D.arrived.filter(x => x !== id);
       save(); refreshWords(); closeSheet(); render(); toast('Deleted.');
       break;
     case 'clear-arrived': D.arrived = []; save(); render(); break;
+    case 'sync-in': case 'sync-new': {
+      const email = val('y-email'), pass = ($('#y-pass') || {}).value || '', isNew = b.dataset.act === 'sync-new';
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { syncError('Type your email address.'); break; }
+      if (pass.length < 8) { syncError(isNew ? 'Choose a password of at least 8 characters.' : 'Type your password.'); break; }
+      b.disabled = true;
+      sync.signIn(email, pass, isNew).then(() => { render(); toast('Signed in. Your progress now syncs.'); }, x => {
+        b.disabled = false;
+        const c = x.code || '';
+        syncError(c === 'invalid_credentials' ? "That email and password don't match. If this is your first time, tap Create account."
+          : c === 'user_already_exists' || c === 'email_exists' ? 'There is already an account with this email. Tap Sign in instead.'
+          : c === 'weak_password' ? 'Choose a longer password.'
+          : c === 'email_not_confirmed' ? 'Supabase wants this email confirmed first. Turn off "Confirm email" in Supabase, or use the link it emailed you.'
+          : c === 'signup_disabled' ? 'New accounts are turned off in Supabase.'
+          : "Couldn't sign in (" + x.message + ').');
+      });
+      break;
+    }
+    case 'sync-now': sync.syncNow(); break;
+    case 'sync-out': sync.signOut().then(() => { render(); toast('Signed out. Your progress stays on this device.'); }); break;
     case 'copy-backup': {
       const text = JSON.stringify({app: 'hebrew-cards', v: 1, saved: new Date().toISOString(), data: D});
       const done = () => toast('Backup copied. Paste it into Notes or an email to keep it.');
@@ -851,7 +923,7 @@ document.addEventListener('click', e => {
     case 'import-dir': D.filters.dir = id; save(); closeSheet(); render(); toast('Switched to ' + (DIRNAME[id] || 'Both ways') + '.'); break;
     case 'reset-all':
       if (!ok) { confirmSheet('Reset everything', 'All your progress, past answers, streak and edits on this device will be wiped. Words you added are kept. This cannot be undone unless you have a backup.', 'reset-all'); break; }
-      D.cards = {}; D.stats = {}; D.log = {}; D.edits = {}; save(); refreshWords(); closeSheet(); render(); toast('Progress reset.');
+      D.cards = {}; D.stats = {}; D.log = {}; D.edits = {}; D.wipedAt = Date.now(); save(); refreshWords(); closeSheet(); render(); toast('Progress reset.');
       break;
   }
 });
@@ -883,7 +955,7 @@ document.addEventListener('change', e => {
   else if (t.id === 's-tr') s.translit = t.checked;
   else if (t.id === 's-au') s.autoplay = t.checked;
   else return;
-  save(); toast('Saved.');
+  D.setAt = Date.now(); save(); toast('Saved.');
 });
 document.addEventListener('keydown', e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -934,6 +1006,17 @@ try { if (navigator.storage && navigator.storage.persist) navigator.storage.pers
 try {
   if ('serviceWorker' in navigator && window.top === window && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+} catch (e) {}
+try {
+  if (window.HebrewSync && store) {
+    sync = HebrewSync.create({
+      get: () => D,
+      // Progress merged with the online copy: keep it here too. Mid-session the screen is left alone.
+      apply: m => { D = load(Object.assign({}, D, m)); saveHere(); refreshWords(); if (!S) render(); },
+      changed: () => { if (VIEW === 'options') syncChanged(); }
+    });
+    sync.syncNow();
   }
 } catch (e) {}
 route();

@@ -1,8 +1,8 @@
 // Offline support: the app shell and word list are fetched fresh when online
 // (so updates arrive) and served from the cache when offline. Audio and fonts
 // are cached the first time they play or load.
-const SHELL = 'hebrew-shell-v1', MEDIA = 'hebrew-media-v1';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'words.js', 'manifest.webmanifest', 'icon-192.png', 'apple-touch-icon.png'];
+const SHELL = 'hebrew-shell-v2', MEDIA = 'hebrew-media-v1';
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'sync.js', 'words.js', 'manifest.webmanifest', 'icon-192.png', 'apple-touch-icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
 });

@@ -65,7 +65,8 @@ section{margin-top:28px}
 .chip small{font-size:13px;opacity:.75;font-variant-numeric:tabular-nums}
 .chip[aria-pressed=true]{background:var(--on);color:var(--onink);border-color:var(--on)}
 .seg{display:flex;background:var(--chip);border-radius:999px;padding:4px;gap:2px;margin-bottom:14px}
-.seg button{flex:1;border:0;background:none;border-radius:999px;min-height:40px;padding:0 10px;font-size:15px;white-space:nowrap}
+.seg button{flex:1;border:0;background:none;border-radius:999px;min-height:40px;padding:4px 10px;font-size:15px;line-height:1.2}
+.dirhelp{margin:-6px 0 14px}
 .seg button[aria-pressed=true]{background:var(--on);color:var(--onink);font-weight:500}
 .label{font-size:14px;color:var(--soft);margin:16px 0 8px}
 .count{font-size:14px;color:var(--soft);margin-top:12px}

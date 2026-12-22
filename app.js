@@ -7,9 +7,9 @@ const CAT_NAME = Object.fromEntries(CATS.map(c => [c.id, c.name]));
 const SOURCES = [
   {id: 'duolingo', name: 'Duolingo'}, {id: 'preply', name: 'Preply'},
   {id: 'textbook', name: 'Textbook'}, {id: 'mine', name: 'Added by me'},
-  {id: 'inbox', name: 'Sent to me'}];
+  {id: 'inbox', name: 'Sent to me'}, {id: 'algoapp', name: 'AlgoApp'}];
 const SRC_NAME = Object.fromEntries(SOURCES.map(s => [s.id, s.name]));
-const NEW_ORDER = {inbox: 0, mine: 0, preply: 1, duolingo: 1, textbook: 2};
+const NEW_ORDER = {inbox: 0, mine: 0, preply: 1, duolingo: 1, algoapp: 1, textbook: 2};
 const MIN = 6e4, STEPS = [1, 10], RELEARN = [10], AHEAD = 20 * MIN, IVL_MAX = 365, LAPSE_MAX = 30;
 const KEY = 'hebrew-cards-v1';
 
@@ -66,11 +66,16 @@ function streak() {
 }
 
 /* ------------------------------------------------------------ words */
+// A word whose progress came from AlgoApp also counts as an AlgoApp word. That isn't in words.js:
+// it comes from the progress saved on this device, so the word list itself stays the same everywhere.
+const fromAlgo = id => ['he', 'en'].some(d => { const c = D.cards[id + ':' + d]; return !!(c && c.algo); });
 function words() {
   const out = [];
   for (const w of BASE.concat(D.added)) {
     const e = D.edits[w.id];
-    out.push(e ? Object.assign({}, w, e) : w);
+    let x = e ? Object.assign({}, w, e) : w;
+    if (fromAlgo(w.id) && !x.src.includes('algoapp')) x = Object.assign({}, x, {src: x.src.concat('algoapp')});
+    out.push(x);
   }
   return out;
 }
@@ -171,7 +176,7 @@ function nextState(prev, g, now, rnd) {
 }
 // Reads a progress file made from AlgoApp: one row per word, [word id, memory strength in days, difficulty 1 to 10,
 // last answer in unix seconds, its button 1 to 4, answers, times forgotten]. Strength is the gap at which the chance of
-// remembering drops to 90%, which is what a card's gap means here too. It only plans: nothing is saved until importGo.
+// remembering drops to 90%, which is what a card's gap means here too. It only plans: importNow saves it.
 function readProgress(text, now) {
   const o = JSON.parse(text);
   if (!o || o.app !== 'hebrew-cards' || o.kind !== 'progress' || !DIRNAME[o.dir] || !Array.isArray(o.cards)) throw new Error('bad file');
@@ -233,9 +238,10 @@ function summary(ws, now) {
 const pctOf = (n, of) => of ? Math.round(n / of * 100) : 0;
 const gradeText = s => s.score == null ? 'Not started' : pct100(s.score) + '% ' + letter(s.score);
 const gradeCls = s => s.score == null ? 'off' : letterCls(letter(s.score));
-// One word's grade in the directions being studied; with both, the weaker one counts. Null if it's hidden or not started.
-function wordGrade(w, now) {
-  const cs = w.off ? [] : dirs().map(d => D.cards[w.id + ':' + d]).filter(Boolean);
+// One word's grade in the directions given (the ones being studied unless said otherwise); with both, the weaker
+// one counts. Null if it's hidden or not started.
+function wordGrade(w, now, ds) {
+  const cs = w.off ? [] : (ds || dirs()).map(d => D.cards[w.id + ':' + d]).filter(Boolean);
   if (!cs.length) return null;
   const r = Math.min(...cs.map(c => recall(c, now)));
   return {r, l: letter(r), gap: Math.min(...cs.map(c => c.ivl || 0))};
@@ -286,7 +292,8 @@ function history(now) {
 // Button 0 marks where a word's progress was reset. Seconds are missing on the one answer
 // carried over from before the log existed. Quick practice isn't logged: it never changes the schedule.
 const ANSWER = ['Progress reset', 'Again', 'Hard', 'Good', 'Easy'];
-const DIRNAME = {he: 'Hebrew first', en: 'English first'};
+const DIRNAME = {he: 'Hebrew to English', en: 'English to Hebrew'};
+const DIRHELP = {he: 'You see the Hebrew and say what it means in English.', en: 'You see the English and say it in Hebrew.', both: 'Both: Hebrew to English first, then English to Hebrew once you know a word.'};
 function logOf(keys) {
   const out = [];
   for (const k of keys) for (const e of D.log[k] || []) out.push({k, dir: k.split(':')[1], t: e[0] * 1000, g: e[1], s: e[2]});
@@ -542,8 +549,9 @@ function studyView() {
 
   <section><h2>What to study</h2>
     <div class="seg" role="group" aria-label="Direction">
-      ${[['he', 'Hebrew first', 'See Hebrew, say the English'], ['en', 'English first', 'See English, say the Hebrew'], ['both', 'Both ways', 'Both directions']].map(([k, n, l]) => `<button data-dir="${k}" aria-pressed="${D.filters.dir === k}" aria-label="${l}">${n}</button>`).join('')}
+      ${[['he', 'Hebrew to English'], ['en', 'English to Hebrew'], ['both', 'Both']].map(([k, n]) => `<button data-dir="${k}" aria-pressed="${D.filters.dir === k}">${n}</button>`).join('')}
     </div>
+    <p class="sub dirhelp">${esc(DIRHELP[D.filters.dir] || '')}</p>
     <p class="label">Categories</p>
     <div class="chips" role="group" aria-label="Categories">${CATS.map(c => { const n = WORDS.filter(w => w.cat === c.id && !w.off && srcOn(w)).length; return n ? `<button class="chip" data-cat="${c.id}" aria-pressed="${catOn(c.id)}">${esc(c.name)} <small>${n}</small></button>` : ''; }).join('')}
       ${WORDS.some(w => !w.cat) ? `<button class="chip" data-cat="none" aria-pressed="${catOn('none')}">No category <small>${WORDS.filter(w => !w.cat).length}</small></button>` : ''}</div>
@@ -561,7 +569,8 @@ function wordsResults() {
   const q = bare(wq).toLowerCase().trim();
   let list = WORDS.filter(w => (!wcat || w.cat === wcat || (wcat === 'none' && !w.cat)) && (!wstat || status(w)[0] === wstat || (wstat === 'learn' && status(w)[0] === 'hard')));
   if (q) list = list.filter(w => bare(w.he).includes(q) || (w.pair && bare(w.pair.he).includes(q)) || w.en.toLowerCase().includes(q) || (w.tr || '').toLowerCase().includes(q));
-  const now = Date.now(), gr = new Map(list.map(w => [w.id, wordGrade(w, now)]));
+  // The Words list grades each word on both directions, so progress shows whichever way it was studied.
+  const now = Date.now(), gr = new Map(list.map(w => [w.id, wordGrade(w, now, ['he', 'en'])]));
   if (wgrade) list = list.filter(w => { const g = gr.get(w.id); return g && g.l === wgrade; });
   if (wsort) {
     // By grade, then by how long the gap between reviews has grown. Words without a grade go last either way.
@@ -573,7 +582,7 @@ function wordsResults() {
   ${list.length > wlimit ? `<button class="btn more" data-act="more-rows">Show ${Math.min(80, list.length - wlimit)} more of ${list.length - wlimit}</button>` : ''}`;
 }
 function wordsView() {
-  return `<div class="head"><div><h1>Words</h1><p class="sub">${WORDS.length} words · ${WORDS.filter(w => status(w)[0] === 'known').length} known well${{en: ' · English first grades', both: ' · grades for both ways'}[D.filters.dir] || ''}</p></div>
+  return `<div class="head"><div><h1>Words</h1><p class="sub">${WORDS.length} words · ${WORDS.filter(w => status(w)[0] === 'known').length} known well · grades for both ways</p></div>
     <button class="btn pri small" data-act="add">+ Add a word</button></div>
   <div class="search"><input type="search" id="wq" placeholder="Search Hebrew or English" value="${esc(wq)}" aria-label="Search words" autocomplete="off">
     <div class="filters2"><select id="wcat" aria-label="Category"><option value="">All categories</option>${CATS.map(c => `<option value="${c.id}"${wcat === c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}<option value="none"${wcat === 'none' ? ' selected' : ''}>No category</option></select>
@@ -701,7 +710,7 @@ function settingsView() {
   </div></section>
   <section class="card"><div class="top"><span>AlgoApp progress</span></div><div class="pbody">
     <p style="margin:0 0 12px;color:var(--muted)">${fromAlgo ? `${fromAlgo} word${fromAlgo === 1 ? '' : 's'} started from your AlgoApp progress.` : "Choose your AlgoApp progress file, and words you haven't started here will carry on from where AlgoApp left off."}</p>
-    <button class="btn wide" data-act="import">${fromAlgo ? 'Choose another file' : 'Choose file'}</button><input type="file" id="s-import" accept=".json,application/json" aria-label="AlgoApp progress file" hidden>
+    <button class="btn wide" data-act="import">${fromAlgo ? 'Choose another file' : 'Choose file'}</button><input type="file" id="s-import" aria-label="AlgoApp progress file" hidden>
   </div></section>
   <section class="card"><div class="top"><span>About your words</span></div><div class="pbody">
     <ul class="facts">${bySrc.map(([n, c]) => `<li>${esc(n)}: ${c} word${c === 1 ? '' : 's'}</li>`).join('')}<li>Word list updated ${esc(window.HEBREW_BUILT || '')}</li><li>Voice: Carmit (Apple), until better voices are added</li></ul>
@@ -794,26 +803,26 @@ function restoreSheet() {
     <p id="r-err" class="tag" hidden></p>
     <button class="btn pri wide" data-act="restore-go">Restore</button></div>`);
 }
-let PLAN = null;
 const sheetTop = title => `<div class="top"><span>${title}</span><button class="link" style="color:var(--muted)" data-act="close-sheet">Close</button></div>`;
-function importSheet(p) {
-  PLAN = p;
+// Adds the progress as soon as the file is read, with no second button to miss, then says what happened.
+// It never touches a card already studied here, so choosing the file again is harmless.
+function importNow(p) {
+  if (p.n) { Object.assign(D.cards, p.add); save(); refreshWords(); render(); }
+  // Read back what was actually saved, so the message can't claim more than the device kept.
+  let kept = 0;
+  try { const v = JSON.parse((store && store.getItem(KEY)) || 'null'); kept = v && v.cards ? Object.keys(v.cards).filter(k => v.cards[k] && v.cards[k].algo).length : 0; } catch (e) { kept = 0; }
   const w = (n, one, many) => `<b>${n}</b> word${n === 1 ? ' ' + one : 's ' + many}`, later = p.n - p.due, facts = [];
-  if (p.n) facts.push(`${w(p.n, 'starts', 'start')} from your AlgoApp progress, as ${DIRNAME[p.dir]} cards`);
+  if (p.n) facts.push(`${w(p.n, 'was', 'were')} added from your AlgoApp progress, as ${DIRNAME[p.dir]} cards`);
   if (p.due) facts.push(`${w(p.due, 'is', 'are')} due now${later ? `, the other ${later} later` : ''}`);
-  if (p.kept) facts.push(`${w(p.kept, "you've already studied here stays as it is", "you've already studied here stay as they are")}`);
-  if (p.skipped) facts.push(`${w(p.skipped, "in the file can't be used", "in the file can't be used")}`);
-  openSheet(`${sheetTop('AlgoApp progress')}<div class="pbody">${p.n ? '' : '<p style="margin:0 0 12px">There is nothing new to add.</p>'}
-    <ul class="facts">${facts.map(f => `<li>${f}</li>`).join('')}</ul>
-    <div class="row">${p.n ? '<button class="btn pri" data-act="import-go">Add progress</button>' : ''}<button class="btn" data-act="close-sheet">${p.n ? 'Cancel' : 'Close'}</button></div></div>`);
-}
-function importGo() {
-  const p = PLAN; PLAN = null; if (!p) return;
-  Object.assign(D.cards, p.add); save(); render();
-  const done = `Added ${p.n} word${p.n === 1 ? '' : 's'}.`;
-  if (dirs().includes(p.dir)) { closeSheet(); toast(done); return; }
-  openSheet(`${sheetTop('Progress added')}<div class="pbody"><p style="margin:0 0 16px">${done} They are ${DIRNAME[p.dir]} cards, and you're studying ${DIRNAME[D.filters.dir]}, so you won't see them until you switch.</p>
-    <div class="row"><button class="btn pri" data-act="import-dir" data-id="${p.dir}">Study ${DIRNAME[p.dir]}</button><button class="btn" data-act="import-dir" data-id="both">Study both ways</button><button class="btn" data-act="close-sheet">Not now</button></div></div>`);
+  if (p.kept) facts.push(`${w(p.kept, 'already has progress here, so it stays as it is', 'already have progress here, so they stay as they are')}`);
+  if (p.skipped) facts.push(`${w(p.skipped, "in the file couldn't be used", "in the file couldn't be used")}`);
+  facts.push(store ? `Saved on this device: <b>${kept}</b> word${kept === 1 ? '' : 's'} with AlgoApp progress` : "This browser can't save, so the progress will be lost when the app closes");
+  const switchRow = p.n && !dirs().includes(p.dir)
+    ? `<p style="margin:0 0 12px">You're studying ${DIRNAME[D.filters.dir]}, so these cards come up once you switch. Their grades already show in Words.</p>
+      <div class="row"><button class="btn pri" data-act="import-dir" data-id="${p.dir}">Study ${DIRNAME[p.dir]}</button><button class="btn" data-act="import-dir" data-id="both">Study both</button><button class="btn" data-act="close-sheet">Not now</button></div>`
+    : '<div class="row"><button class="btn pri" data-act="close-sheet">Done</button></div>';
+  openSheet(`${sheetTop(p.n ? 'AlgoApp progress added' : 'AlgoApp progress')}<div class="pbody">${p.n ? '' : '<p style="margin:0 0 12px">There was nothing new to add.</p>'}
+    <ul class="facts">${facts.map(f => `<li>${f}</li>`).join('')}</ul>${switchRow}</div>`);
 }
 let toastT = null;
 function toast(msg) {
@@ -919,8 +928,7 @@ document.addEventListener('click', e => {
       break;
     }
     case 'import': $('#s-import').click(); break;
-    case 'import-go': importGo(); break;
-    case 'import-dir': D.filters.dir = id; save(); closeSheet(); render(); toast('Switched to ' + (DIRNAME[id] || 'Both ways') + '.'); break;
+    case 'import-dir': D.filters.dir = id; save(); closeSheet(); render(); toast('Switched to ' + (DIRNAME[id] || 'both ways') + '.'); break;
     case 'reset-all':
       if (!ok) { confirmSheet('Reset everything', 'All your progress, past answers, streak and edits on this device will be wiped. Words you added are kept. This cannot be undone unless you have a backup.', 'reset-all'); break; }
       D.cards = {}; D.stats = {}; D.log = {}; D.edits = {}; D.wipedAt = Date.now(); save(); refreshWords(); closeSheet(); render(); toast('Progress reset.');
@@ -942,7 +950,7 @@ document.addEventListener('change', e => {
   const t = e.target, s = D.settings;
   if (t.id === 's-import') {
     const f = t.files && t.files[0]; if (!f) return;
-    f.text().then(x => importSheet(readProgress(x, Date.now()))).catch(() => toast("That isn't an AlgoApp progress file for this app.")).finally(() => { t.value = ''; });
+    f.text().then(x => importNow(readProgress(x, Date.now()))).catch(() => toast("That isn't an AlgoApp progress file for this app.")).finally(() => { t.value = ''; });
     return;
   }
   if (['wcat', 'wstat', 'wgrade', 'wsort'].includes(t.id)) {

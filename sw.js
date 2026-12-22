@@ -2,7 +2,7 @@
 // (so updates arrive) and served from the cache when offline. Audio and fonts
 // are cached the first time they play or load.
 const SHELL = 'hebrew-shell-v2', MEDIA = 'hebrew-media-v1';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'sync.js', 'words.js', 'manifest.webmanifest', 'icon-192.png', 'apple-touch-icon.png'];
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'sync.js', 'schedule.js', 'words.js', 'manifest.webmanifest', 'icon-192.png', 'apple-touch-icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
 });

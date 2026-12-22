@@ -10,7 +10,8 @@ const SOURCES = [
   {id: 'inbox', name: 'Sent to me'}, {id: 'algoapp', name: 'AlgoApp'}];
 const SRC_NAME = Object.fromEntries(SOURCES.map(s => [s.id, s.name]));
 const NEW_ORDER = {inbox: 0, mine: 0, preply: 1, duolingo: 1, algoapp: 1, textbook: 2};
-const MIN = 6e4, STEPS = [1, 10], RELEARN = [10], AHEAD = 20 * MIN, IVL_MAX = 365, LAPSE_MAX = 30;
+const SCHED = window.HebrewSchedule; // when a word comes back (schedule.js)
+const MIN = 6e4, AHEAD = 20 * MIN, IVL_MAX = SCHED.IVL_MAX;
 const KEY = 'hebrew-cards-v1';
 
 const $ = s => document.querySelector(s);
@@ -26,7 +27,7 @@ try { store = window.localStorage; store.setItem('_t', '1'); store.removeItem('_
 const DEF = {
   cards: {}, stats: {}, log: {}, edits: {}, added: [], seen: null, arrived: [],
   gone: {}, setAt: 0, wipedAt: 0, // for sync: words deleted (id: when), when settings last changed, when progress was last reset
-  settings: {newPerDay: 10, dailyGoal: 10, vowels: 'always', translit: true, autoplay: true},
+  settings: {newPerDay: 20, newV: 2, dailyGoal: 10, keep: 90, vowels: 'always', translit: true, autoplay: true},
   filters: {cats: {}, srcs: {}, dir: 'he'}
 };
 function load(src) {
@@ -36,6 +37,9 @@ function load(src) {
   if (v && typeof v === 'object') {
     for (const k of Object.keys(d)) if (v[k] !== undefined) d[k] = v[k];
     d.settings = Object.assign(clone(DEF.settings), v.settings || {});
+    // 22 Dec 2026: the usual new words per day went from 10 to 20. Progress saved before then (no newV) moves up
+    // once if it was still on 10. Any other number was picked by hand, and picking 10 again sticks.
+    if (v.settings && !v.settings.newV && v.settings.newPerDay === 10) d.settings.newPerDay = DEF.settings.newPerDay;
     d.filters = Object.assign(clone(DEF.filters), v.filters || {});
   }
   // Keep only log entries that make sense, so a damaged backup can't block a word from being studied.
@@ -144,36 +148,8 @@ const PLAY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5v5h
 const playBtn = (id, which, sm) => `<button class="play${sm ? ' sm' : ''}" data-play="${esc(id)}" data-which="${which || 1}" aria-label="Play pronunciation">${PLAY_SVG}</button>`;
 
 /* ------------------------------------------------------------ scheduling */
-// rnd (0 to 1) spreads out longer gaps a little. It is drawn once when the answer shows, so
-// working the state out again when a button is pressed gives the gap that was on the button.
-function nextState(prev, g, now, rnd) {
-  const c = prev ? Object.assign({}, prev) : {s: 0, ef: 2.5, ivl: 0, step: 0, reps: 0, lapses: 0};
-  const grad = ivl => { c.s = 2; c.ivl = ivl; c.step = 0; c.due = addDays(now, ivl); };
-  if (c.s === 0 || c.s === 1) {
-    if (g === 1) { c.s = 1; c.step = 0; c.due = now + STEPS[0] * MIN; }
-    else if (g === 2) { c.s = 1; c.due = now + (c.step === 0 && STEPS.length > 1 ? (STEPS[0] + STEPS[1]) / 2 : STEPS[c.step]) * MIN; }
-    else if (g === 3) { c.step++; if (c.step >= STEPS.length) grad(1); else { c.s = 1; c.due = now + STEPS[c.step] * MIN; } }
-    else grad(4);
-  } else if (c.s === 2) {
-    if (g === 1) { c.lapses++; c.ef = Math.max(1.3, c.ef - 0.2); c.ivl = Math.min(LAPSE_MAX, Math.max(1, Math.round(c.ivl * 0.3))); c.s = 3; c.step = 0; c.due = now + RELEARN[0] * MIN; }
-    else {
-      let iv;
-      if (g === 2) { iv = c.ivl * 1.2; c.ef = Math.max(1.3, c.ef - 0.15); }
-      else if (g === 3) iv = c.ivl * c.ef;
-      else { iv = c.ivl * c.ef * 1.3; c.ef += 0.15; }
-      iv = Math.max(c.ivl + 1, Math.round(iv));
-      if (iv > 3) iv = Math.round(iv * (0.95 + rnd * 0.1));
-      c.ivl = Math.min(IVL_MAX, iv); c.due = addDays(now, c.ivl);
-    }
-  } else {
-    if (g === 1) { c.step = 0; c.due = now + RELEARN[0] * MIN; }
-    else if (g === 2) c.due = now + RELEARN[c.step] * MIN;
-    else if (g === 3) { c.step++; if (c.step >= RELEARN.length) { c.s = 2; c.due = addDays(now, c.ivl); } else c.due = now + RELEARN[c.step] * MIN; }
-    else { c.s = 2; c.ivl += 1; c.due = addDays(now, c.ivl); }
-  }
-  c.reps++; c.last = now; c.lastG = g;
-  return c;
-}
+// How sure to be of a word when it comes back, in percent. The names and numbers are AlgoApp's.
+const KEEP = [[85, 'Light'], [90, 'Balanced'], [95, 'Intensive']];
 // Reads a progress file made from AlgoApp: one row per word, [word id, memory strength in days, difficulty 1 to 10,
 // last answer in unix seconds, its button 1 to 4, answers, times forgotten]. Strength is the gap at which the chance of
 // remembering drops to 90%, which is what a card's gap means here too. It only plans: importNow saves it.
@@ -204,16 +180,15 @@ function label(c, now) {
 function newLeft() { const t = today(); return Math.max(0, D.settings.newPerDay + (t.extra || 0) - (t.new || 0)); }
 
 /* ------------------------------------------------------------ grades and what's due */
-// A card's grade is its chance of being remembered right now, on the FSRS forgetting
-// curve. A card that has moved on to day-long gaps is treated as having a memory
-// strength equal to its current gap, so it sits at 90% on the day it falls due and
-// keeps fading if it waits. Cards still in their minute-long learning steps count as F.
-const DAY = 864e5, DECAY = -0.5, FACTOR = 19 / 81;
+// A card's grade is its chance of being remembered right now, on AlgoApp's forgetting curve
+// (schedule.js). It keeps fading if a card waits past its day. Cards still in their minute-long
+// learning steps count as F.
+const DAY = 864e5;
 const GRADES = ['F', 'E', 'D', 'C', 'B', 'A'];
-function recall(c, now) {
-  const t = Math.max(0, (now - (c.last || now)) / DAY);
-  if (c.s === 2) return Math.pow(1 + FACTOR * t / Math.max(1, c.ivl), DECAY);
-  return Math.min(0.49, Math.pow(1 + FACTOR * t / 0.1, DECAY));
+function recall(k, now) {
+  const c = D.cards[k], t = Math.max(0, (now - (c.last || now)) / DAY);
+  if (c.s === 2) return SCHED.curve(t, SCHED.memory(c, D.log[k]).st);
+  return Math.min(0.49, SCHED.curve(t, 0.1));
 }
 const pct100 = r => Math.round(r * 100);
 // The letter goes by the rounded percent, so what's on screen never says "90% B".
@@ -225,9 +200,9 @@ function summary(ws, now) {
   const out = {cards: 0, neu: 0, started: 0, sum: 0, g: {F: 0, E: 0, D: 0, C: 0, B: 0, A: 0}, due: {now: 0, day: 0, week: 0, month: 0, later: 0}};
   for (const w of ws) for (const d of dirs()) {
     out.cards++;
-    const c = D.cards[w.id + ':' + d];
+    const k = w.id + ':' + d, c = D.cards[k];
     if (!c) { out.neu++; continue; }
-    const r = recall(c, now);
+    const r = recall(k, now);
     out.started++; out.sum += r; out.g[letter(r)]++;
     const left = c.due - now;
     out.due[left <= 0 ? 'now' : left < DAY ? 'day' : left < 7 * DAY ? 'week' : left < 30 * DAY ? 'month' : 'later']++;
@@ -241,10 +216,10 @@ const gradeCls = s => s.score == null ? 'off' : letterCls(letter(s.score));
 // One word's grade in the directions given (the ones being studied unless said otherwise); with both, the weaker
 // one counts. Null if it's hidden or not started.
 function wordGrade(w, now, ds) {
-  const cs = w.off ? [] : (ds || dirs()).map(d => D.cards[w.id + ':' + d]).filter(Boolean);
-  if (!cs.length) return null;
-  const r = Math.min(...cs.map(c => recall(c, now)));
-  return {r, l: letter(r), gap: Math.min(...cs.map(c => c.ivl || 0))};
+  const ks = w.off ? [] : (ds || dirs()).map(d => w.id + ':' + d).filter(k => D.cards[k]);
+  if (!ks.length) return null;
+  const r = Math.min(...ks.map(k => recall(k, now)));
+  return {r, l: letter(r), gap: Math.min(...ks.map(k => D.cards[k].ivl || 0))};
 }
 const gradeMark = g => g ? `<span class="gr ${letterCls(g.l)}" role="img" aria-label="Grade ${g.l}">${g.l}</span>` : '<span class="gr off" role="img" aria-label="No grade"></span>';
 
@@ -310,6 +285,12 @@ function estimate(nn, nl, nr) {
   const m = Math.ceil((nn * 3 + nl * 2 + nr * 1.1) * history(Date.now()).avgMs / MIN);
   return m <= 1 ? 'about a minute' : 'about ' + m + ' min';
 }
+// How long the rest of the new words will take after today's, at the pace set in Settings.
+function newLater(left) {
+  if (left <= 0) return '';
+  const days = Math.ceil(left / D.settings.newPerDay);
+  return `${left} more new word${left === 1 ? '' : 's'} after today, about ${days} day${days === 1 ? '' : 's'} at ${D.settings.newPerDay} a day.`;
+}
 function pools(now) {
   const learn = [], rev = [], neu = [], end = addDays(now, 1);
   for (const w of selected()) for (const d of dirs()) {
@@ -336,7 +317,7 @@ function startSession(mode, opts) {
     S = {mode, q, total: q.length, missed: new Set(), right: 0, cur: null, rev: false, hist: []};
   } else {
     const p = pools(now);
-    S = {mode: 'srs', learn: p.learn, rev: shuffle(p.rev), neu: p.neu.slice(0, newLeft()), n: 0, cur: null, rev2: false, prev: null, hist: [], done: 0};
+    S = {mode: 'srs', learn: p.learn, rev: shuffle(p.rev), neu: p.neu.slice(0, newLeft()), cur: null, rev2: false, prev: null, hist: [], done: 0};
   }
   $('#study').hidden = false; $('#tabs').hidden = true; document.body.style.overflow = 'hidden';
   nextCard();
@@ -348,8 +329,9 @@ function endSession() {
 function pick(now) {
   S.learn.sort((a, b) => D.cards[a].due - D.cards[b].due);
   if (S.learn.length && D.cards[S.learn[0]].due <= now) return S.learn.shift();
-  const r = S.rev.length, n = S.neu.length;
-  if (r || n) { if (!n || (r && S.n % 4 !== 3)) return S.rev.shift(); return S.neu.shift(); }
+  // New words lead, taking turns with due reviews, so a short session still gets through both.
+  if (S.neu.length && (S.lastRev !== false || !S.rev.length)) { S.lastRev = false; return S.neu.shift(); }
+  if (S.rev.length) { S.lastRev = true; return S.rev.shift(); }
   if (S.learn.length && D.cards[S.learn[0]].due <= now + AHEAD) return S.learn.shift();
   return null;
 }
@@ -363,8 +345,7 @@ function reveal() {
   else {
     if (S.rev2) return;
     const now = Date.now(), c = D.cards[S.cur];
-    S.rnd = Math.random();
-    S.prev = [1, 2, 3, 4].map(g => nextState(c, g, now, S.rnd));
+    S.prev = [1, 2, 3, 4].map(g => SCHED.next(c, g, now, D.settings.keep, D.log[S.cur]));
     S.rev2 = true;
   }
   const w = BY_ID.get(S.cur.split(':')[0]);
@@ -382,9 +363,9 @@ function grade(g) {
   }
   if (!S.rev2) return;
   const now = Date.now(), k = S.cur, old = D.cards[k], t = today(now);
-  S.hist.push({k, old: old ? Object.assign({}, old) : null, day: ymd(now), t: Object.assign({}, t), learn: S.learn.slice(), rev: S.rev.slice(), neu: S.neu.slice(), n: S.n, done: S.done});
+  S.hist.push({k, old: old ? Object.assign({}, old) : null, day: ymd(now), t: Object.assign({}, t), learn: S.learn.slice(), rev: S.rev.slice(), neu: S.neu.slice(), lastRev: S.lastRev, done: S.done});
   if (S.hist.length > 30) S.hist.shift();
-  const c = nextState(old, g, now, S.rnd), ms = Math.min(MIN, Math.max(0, now - (S.shown || now)));
+  const c = SCHED.next(old, g, now, D.settings.keep, D.log[k]), ms = Math.min(MIN, Math.max(0, now - (S.shown || now)));
   D.cards[k] = c;
   (D.log[k] = D.log[k] || []).push([Math.floor(now / 1000), g, Math.max(1, Math.round(ms / 1000))]);
   if (!old) t.new = (t.new || 0) + 1;
@@ -392,7 +373,7 @@ function grade(g) {
   t['a' + g] = (t['a' + g] || 0) + 1;
   t.ms = (t.ms || 0) + ms;
   if (c.s === 1 || c.s === 3) S.learn.push(k);
-  S.n++; S.done++;
+  S.done++;
   save(); nextCard();
 }
 function undo() {
@@ -401,7 +382,7 @@ function undo() {
   if (h.old) D.cards[h.k] = h.old; else delete D.cards[h.k];
   D.stats[h.day] = h.t;
   const past = D.log[h.k]; if (past) { past.pop(); if (!past.length) delete D.log[h.k]; }
-  S.learn = h.learn; S.rev = h.rev; S.neu = h.neu; S.n = h.n; S.done = h.done;
+  S.learn = h.learn; S.rev = h.rev; S.neu = h.neu; S.lastRev = h.lastRev; S.done = h.done;
   S.cur = h.k; S.rev2 = false; S.shown = Date.now(); save(); reveal();
 }
 
@@ -535,6 +516,7 @@ function studyView() {
   const pct = x => sel.length ? (x / sel.length * 100).toFixed(1) + '%' : '0';
   const st = streak();
   const any = nl + nr + nn;
+  const later = newLater(p.neu.length - nn);
   const hard = WORDS.filter(w => !w.off && isHard(w)).length;
   const sub = [st ? `${st}-day streak` : 'No streak yet', t.rev ? `${t.rev} card${t.rev === 1 ? '' : 's'} today` : 'Nothing studied today'].join(' · ');
   return `<div class="head"><div><h1>Hebrew</h1><p class="sub">${esc(sub)}</p></div></div>
@@ -543,7 +525,8 @@ function studyView() {
     <div class="bar" role="img" aria-label="${known} known, ${rev} reviewing, ${lrn} learning out of ${sel.length}"><i class="k" style="width:${pct(known)}"></i><i class="r" style="width:${pct(rev)}"></i><i class="lr" style="width:${pct(lrn)}"></i></div>
     <div class="legend"><span><i style="background:var(--m)"></i>${known} known</span><span><i style="background:color-mix(in srgb,var(--m) 45%,transparent)"></i>${rev} reviewing</span><span><i style="background:var(--rule)"></i>${lrn} learning</span><span>${sel.length - known - rev - lrn} not started</span></div>
     <div class="go">${any ? '' : `<p class="msg">${p.neuAll ? "You've learned today's new words. Nice work." : 'Nothing due in what you picked.'}</p>`}
-      ${any ? `<button class="btn pri wide" data-act="start">Study now <small class="est">· ${esc(estimate(nn, nl, nr))}</small></button>` : (p.neuAll ? `<button class="btn pri wide" data-act="more">Learn 10 more new words</button>` : `<button class="btn pri wide" data-act="cram">Quick practice</button>`)}</div></div>
+      ${any ? `<button class="btn pri wide" data-act="start">Study now <small class="est">· ${esc(estimate(nn, nl, nr))}</small></button>` : (p.neuAll ? `<button class="btn pri wide" data-act="more">Learn 10 more new words</button>` : `<button class="btn pri wide" data-act="cram">Quick practice</button>`)}
+      ${later ? `<p class="cnote">${esc(later)}</p>` : ''}</div></div>
 
   <section>${wordsChartCard(sel, now, 'The words you picked')}</section>
 
@@ -694,8 +677,10 @@ function settingsView() {
   const bySrc = SOURCES.map(x => [x.name, WORDS.filter(w => w.src.includes(x.id)).length]).filter(x => x[1]);
   return `<div class="head"><div><h1>Settings</h1><p class="sub">Saved on this device.</p></div></div>
   <div class="card"><div class="top"><span>Studying</span></div><div class="pbody">
-    <label class="toggle"><span>New words per day<small>Reviews are never limited.</small></span>
+    <label class="toggle"><span>New words per day<small>They come first, taking turns with reviews. More a day also means more reviews later.</small></span>
       <select id="s-new">${[5, 10, 15, 20, 30, 50].map(n => `<option${s.newPerDay === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label class="toggle"><span>How well to remember<small>Words come back when your chance of knowing them drops to ${s.keep}%. Higher means more reviews.</small></span>
+      <select id="s-keep">${KEEP.map(([n, name]) => `<option value="${n}"${s.keep === n ? ' selected' : ''}>${name}</option>`).join('')}</select></label>
     <label class="toggle"><span>Daily goal<small>Reviews a day. Stats counts the days you reach it.</small></span>
       <select id="s-goal">${[10, 20, 30, 50, 100].map(n => `<option${s.dailyGoal === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
     <label class="toggle"><span>Vowel marks<small>Real Hebrew is usually written without them.</small></span>
@@ -761,7 +746,7 @@ function wordSheet(id) {
   let lost = 0;
   for (const d of ['he', 'en']) {
     const k = w.id + ':' + d, c = D.cards[k]; if (!c) continue;
-    const r = recall(c, now), l = letter(r), L = D.log[k] || [], kept = L.length - 1 - L.map(e => e[1]).lastIndexOf(0); // answers since the last reset
+    const r = recall(k, now), l = letter(r), L = D.log[k] || [], kept = L.length - 1 - L.map(e => e[1]).lastIndexOf(0); // answers since the last reset
     lost += Math.max(0, c.reps - kept);
     const when = c.due <= now ? 'due now' : c.s === 2 ? 'next on ' + shortDate(c.due) : 'still learning';
     facts.push(`${w.off ? '' : `<span class="pill ${letterCls(l)}">${c.s === 2 ? pct100(r) + '% ' : ''}${l}</span>`}${DIRNAME[d]}: seen ${c.reps} time${c.reps === 1 ? '' : 's'}, forgot ${c.lapses}, ${when}${c.algo ? `. In AlgoApp: seen ${c.algo[4]} time${c.algo[4] === 1 ? '' : 's'}, forgot ${c.algo[5]}` : ''}`);
@@ -958,12 +943,14 @@ document.addEventListener('change', e => {
     wlimit = 80; $('#wres').innerHTML = wordsResults(); return; // only the list, so the menu keeps its focus
   }
   if (t.id === 's-new') s.newPerDay = +t.value;
+  else if (t.id === 's-keep') s.keep = +t.value;
   else if (t.id === 's-goal') s.dailyGoal = +t.value;
   else if (t.id === 's-vow') s.vowels = t.value;
   else if (t.id === 's-tr') s.translit = t.checked;
   else if (t.id === 's-au') s.autoplay = t.checked;
   else return;
   D.setAt = Date.now(); save(); toast('Saved.');
+  if (t.id === 's-keep') { render(); $('#s-keep').focus(); } // the text beside it shows the percent
 });
 document.addEventListener('keydown', e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;

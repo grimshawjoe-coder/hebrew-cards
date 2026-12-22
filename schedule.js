@@ -35,12 +35,12 @@ const remembered = (st, df, r, g) => strength(st * (1 + Math.exp(W[8]) * (11 - d
 // Forgotten at a review.
 const forgotten = (st, df, r) => strength(Math.min(st / Math.exp(W[17] * W[18]), W[11] * Math.pow(df, -W[12]) * (Math.pow(st + 1, W[13]) - 1) * Math.exp((1 - r) * W[14])));
 
-// The memory after an answer. m: {s, st, df, last}, or null for a new card.
-function recallStep(m, g, now) {
+// The memory after an answer. m: {s, st, df}, or null for a new card. days: since its last answer.
+function recallStep(m, g, days) {
   if (!m) return {st: Math.max(W[g - 1], 0.1), df: clamp(firstDf(g), 1, 10)};
   const df = nextDf(m.df, g);
   if (m.s !== 2) return {st: shortTerm(m.st, g), df};
-  const r = curve(daysBetween(m.last, now), m.st);
+  const r = curve(days, m.st);
   return {st: g === 1 ? forgotten(m.st, m.df, r) : remembered(m.st, m.df, r, g), df};
 }
 
@@ -70,7 +70,7 @@ function memory(c, log) {
   if (lastOk && es.length >= (c.reps || 0)) {
     for (const [t, g] of es) {
       const now = t * 1000, n = stepOn(m ? m.s : 0, step, g);
-      m = Object.assign(recallStep(m, g, now), {s: n.s, last: now}); step = n.step;
+      m = Object.assign(recallStep(m, g, m ? daysBetween(m.last, now) : 0), {s: n.s, last: now}); step = n.step;
     }
     return {s: c.s, st: m.st, df: m.df, last: c.last};
   }
@@ -83,14 +83,15 @@ function memory(c, log) {
 function next(prev, g, now, keep, log) {
   const c = prev ? Object.assign({}, prev) : {s: 0, ef: 2.5, ivl: 0, step: 0, reps: 0, lapses: 0};
   const m = prev ? memory(prev, log) : null, was = c.s;
-  const n = stepOn(c.s, c.step || 0, g), after = recallStep(m, g, now);
+  const days = m ? daysBetween(m.last, now) : 0;
+  const n = stepOn(c.s, c.step || 0, g), after = recallStep(m, g, days);
   c.st = +after.st.toFixed(8); c.df = +after.df.toFixed(8); c.mt = now;
   c.s = n.s; c.step = n.step;
   if (was === 2 && g === 1) c.lapses++;
   c.ivl = gap(after.st, keep);
   if (was === 2 && g > 1) {
     // Hard, Good and Easy never give the same gap at a review, and always in that order.
-    const of = x => gap(recallStep(m, x, now).st, keep), good = of(3), hard = Math.min(of(2), good), good2 = Math.max(good, hard + 1);
+    const of = x => gap(recallStep(m, x, days).st, keep), good = of(3), hard = Math.min(of(2), good), good2 = Math.max(good, hard + 1);
     c.ivl = Math.min(IVL_MAX, g === 2 ? hard : g === 3 ? good2 : Math.max(of(4), good2 + 1));
   }
   c.due = n.mins ? now + n.mins * MIN : addDays(now, c.ivl);
@@ -98,6 +99,63 @@ function next(prev, g, now, keep, log) {
   return c;
 }
 
-const api = {next, memory, curve, gap, IVL_MAX};
+/* ------------------------------------------------------------ study target */
+// A card counts as learned once its gap is this many days.
+const LEARNED = 30;
+// The same random numbers every time, so the same progress always gives the same forecast.
+function dice(seed) {
+  return () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+// Plays out studying every day from today (day 0), with each review remembered as often as its
+// forgetting curve says. Everything is in day numbers, so past days are below zero.
+// o: cards [{st, df, ivl, last, due}], fresh (cards not started), pace (new a day), doneToday (new
+// ones already started today), days (how far to look), keep, again (how often a new one is missed).
+// Gives learned[d], the share learned by the end of day d, and answers, the average number a day.
+function forecast(o) {
+  const total = o.cards.length + o.fresh, learned = new Array(o.days + 1).fill(0);
+  let answers = 0;
+  const runs = total ? Math.min(8, Math.max(1, Math.ceil(400 / total))) : 0; // few words: play it more times and average
+  for (let run = 0; run < runs; run++) {
+    const roll = dice(run + 1), byDay = Array.from({length: o.days + 1}, () => []);
+    const put = c => { if (c.due <= o.days) byDay[Math.max(0, c.due)].push(c); };
+    let fresh = o.fresh, known = 0;
+    for (const x of o.cards) { const c = Object.assign({}, x); if (c.ivl >= LEARNED) known++; put(c); }
+    for (let d = 0; d <= o.days; d++) {
+      const say = (c, g, days) => { Object.assign(c, recallStep(c.st ? {s: days ? 2 : 1, st: c.st, df: c.df} : null, g, days)); answers++; };
+      const settle = c => { const was = c.ivl >= LEARNED; c.ivl = gap(c.st, o.keep); c.last = d; c.due = d + c.ivl; known += (c.ivl >= LEARNED) - was; put(c); };
+      for (const c of byDay[d]) {
+        const days = Math.max(0, d - c.last);
+        if (!days || roll() < curve(days, c.st)) say(c, 3, days);
+        else { say(c, 1, days); say(c, 3, 0); }
+        settle(c);
+      }
+      for (let n = Math.min(fresh, Math.max(0, o.pace - (d ? 0 : o.doneToday || 0))); n > 0; n--) {
+        const c = {ivl: 0}; fresh--;
+        if (roll() < o.again) { say(c, 1, 0); say(c, 3, 0); }
+        else say(c, 3, 0);
+        say(c, 3, 0); settle(c);
+      }
+      learned[d] += known / total / runs;
+    }
+  }
+  return {learned, answers: runs ? answers / runs / (o.days + 1) : 0};
+}
+const PACE_MAX = 50, FAR = 365;
+// The fewest new words a day that reach the share (0 to 1) by the day, with what that takes.
+// If even PACE_MAX a day isn't enough: ok is false, and soonest is the first day that could work (null if none within a year).
+function plan(o, day, share) {
+  const at = pace => { const f = forecast(Object.assign({}, o, {pace, days: day})); return {pace, share: f.learned[day], answers: f.answers}; };
+  let hi = at(PACE_MAX), lo = 0;
+  if (hi.share < share) return Object.assign(hi, {ok: false, soonest: reach(o, PACE_MAX, share)});
+  while (hi.pace - lo > 1) { const mid = at((lo + hi.pace) >> 1); if (mid.share >= share) hi = mid; else lo = mid.pace; }
+  return Object.assign(hi, {ok: true});
+}
+// The first day the share is reached at a pace, or null if that's more than a year away.
+function reach(o, pace, share) {
+  const d = forecast(Object.assign({}, o, {pace, days: FAR})).learned.findIndex(x => x >= share);
+  return d < 0 ? null : d;
+}
+
+const api = {next, memory, curve, gap, forecast, plan, reach, IVL_MAX, LEARNED, PACE_MAX};
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.HebrewSchedule = api;
 })(typeof window !== 'undefined' ? window : globalThis);

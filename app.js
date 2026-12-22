@@ -27,8 +27,9 @@ try { store = window.localStorage; store.setItem('_t', '1'); store.removeItem('_
 const DEF = {
   cards: {}, stats: {}, log: {}, edits: {}, added: [], seen: null, arrived: [],
   gone: {}, setAt: 0, wipedAt: 0, // for sync: words deleted (id: when), when settings last changed, when progress was last reset
-  settings: {newPerDay: 20, newV: 2, dailyGoal: 10, keep: 90, vowels: 'always', translit: true, autoplay: true},
-  filters: {cats: {}, srcs: {}, dir: 'he'}
+  settings: {newPerDay: 20, newV: 2, dailyGoal: 10, keep: 90, target: null, vowels: 'always', translit: true, autoplay: true},
+  filters: {cats: {}, srcs: {}, dir: 'he'},
+  plan: null // today's pace for the study target, worked out once a day on each device
 };
 function load(src) {
   let v = src || null;
@@ -41,6 +42,8 @@ function load(src) {
     // once if it was still on 10. Any other number was picked by hand, and picking 10 again sticks.
     if (v.settings && !v.settings.newV && v.settings.newPerDay === 10) d.settings.newPerDay = DEF.settings.newPerDay;
     d.filters = Object.assign(clone(DEF.filters), v.filters || {});
+    const t = d.settings.target; // a damaged target is dropped, so it can't stop the app from opening
+    if (t && !(/^\d{4}-\d\d-\d\d$/.test(t.date) && t.pct > 0 && t.pct <= 100)) d.settings.target = null;
   }
   // Keep only log entries that make sense, so a damaged backup can't block a word from being studied.
   const log = d.log && typeof d.log === 'object' ? d.log : {};
@@ -177,7 +180,90 @@ function label(c, now) {
   const m = Math.max(1, Math.round((c.due - now) / MIN));
   return m < 60 ? m + 'm' : Math.round(m / 60) + 'h';
 }
-function newLeft() { const t = today(); return Math.max(0, D.settings.newPerDay + (t.extra || 0) - (t.new || 0)); }
+/* ------------------------------------------------------------ study target */
+// D.settings.target is {date: 'YYYY-MM-DD', pct}: the share of the picked words to have learned by then.
+// A word is learned once it waits 30 days or more between reviews (SCHED.LEARNED). While a target is on,
+// it sets how many new words come each day in place of the setting.
+const PCTS = [50, 60, 70, 80, 90];
+const daysTo = (date, now) => Math.round((dayT(date) - sod(now)) / DAY);
+const isLearned = c => !!c && c.s === 2 && c.ivl >= SCHED.LEARNED;
+const pickedKeys = () => selected().flatMap(w => dirs().map(d => w.id + ':' + d));
+function forecastInput(now) {
+  const cards = [], ks = pickedKeys(), day = t => Math.round((sod(t) - sod(now)) / DAY);
+  let fresh = 0, first = 0, missed = 0;
+  for (const k of ks) {
+    const c = D.cards[k];
+    if (!c) { fresh++; continue; }
+    const m = SCHED.memory(c, D.log[k]);
+    cards.push({st: m.st, df: m.df, ivl: c.s === 2 ? c.ivl : 0, last: Math.min(0, day(c.last || now)), due: c.s === 2 ? day(c.due) : 0});
+  }
+  // How often you miss a brand new word, from your own answers, starting from a guess of 3 in 10.
+  for (const k of Object.keys(D.log)) { const c = D.cards[k], L = D.log[k]; if (c && !c.algo && c.reps === L.length) { first++; if (L[0][1] === 1) missed++; } }
+  return {cards, fresh, keep: D.settings.keep, doneToday: today(now).new || 0, again: (missed + 6) / (first + 20)};
+}
+function targetNow(now) {
+  const t = D.settings.target; if (!t) return null;
+  const ks = pickedKeys(), learned = ks.filter(k => isLearned(D.cards[k])).length, days = daysTo(t.date, now);
+  const out = {date: t.date, pct: t.pct, total: ks.length, learned, share: ks.length ? learned / ks.length : 0, state: 'on', plan: null};
+  if (!ks.length) out.state = 'empty';
+  else if (out.share * 100 >= t.pct) out.state = 'done';
+  else if (days < 0) out.state = 'past';
+  else {
+    const key = JSON.stringify([ymd(now), t, D.settings.keep, D.filters, ks.length]);
+    if (!D.plan || D.plan.key !== key) { D.plan = Object.assign({key}, SCHED.plan(forecastInput(now), days, t.pct / 100)); saveHere(); }
+    out.plan = D.plan; if (!D.plan.ok) out.state = 'soon';
+  }
+  return out;
+}
+function pace() { const t = targetNow(Date.now()); return t && t.state === 'on' ? t.plan.pace : D.settings.newPerDay; }
+const longDate = t => new Date(t).toLocaleDateString('en-GB', {day: 'numeric', month: 'long', year: 'numeric'});
+// What a plan asks for, in a sentence.
+function planText(p, date, pct, now) {
+  const by = shortDate(dayT(date));
+  if (p.ok) return `About ${p.pace} new word${p.pace === 1 ? '' : 's'} and ${Math.round(p.answers)} answers a day (about ${Math.max(1, Math.round(p.answers * history(now).avgMs / MIN))} min) should get you to ${pct}% by ${by}, if you study every day.`;
+  return `That's too soon. Even ${p.pace} new words a day would only reach about ${Math.round(p.share * 100)}% by ${by}.` + (p.soonest == null ? ' Try a lower share, or pick fewer words.' : ` The soonest for ${pct}% is about ${shortDate(addDays(now, p.soonest))}.`);
+}
+function targetCard(now) {
+  const t = targetNow(now);
+  if (!t) return '<p class="tlink"><button class="link" data-act="target">Set a study target</button></p>';
+  const unit = D.filters.dir === 'both' ? 'cards' : 'words', got = Math.floor(t.share * 100);
+  const text = {
+    empty: () => 'Pick some words below to see how your target is going.',
+    done: () => "You've reached your target. New words are back to the number in Settings.",
+    past: () => `Your target date has passed, and you got to ${got}% of the ${t.pct}% you were aiming for. Pick a new date to keep going.`,
+    soon: () => planText(t.plan, t.date, t.pct, now) + ' Until you change it, new words stay at the number in Settings.',
+    on: () => planText(t.plan, t.date, t.pct, now)
+  }[t.state]();
+  return `<section class="card"><div class="top"><span>Study target</span><span class="tag">${t.pct}% by ${esc(shortDate(dayT(t.date)))}</span></div><div class="pbody">
+    <p class="tnum"><b>${fmtFull(t.learned)}</b> of ${fmtFull(t.total)} ${unit} learned (${got}%)</p>
+    <div class="tbar" role="img" aria-label="${got}% learned, aiming for ${t.pct}%"><i style="width:${(t.share * 100).toFixed(1)}%"></i><b style="left:${t.pct}%"></b></div>
+    <p class="cnote">${esc(text)}</p><button class="btn" data-act="target">Change target</button></div></section>`;
+}
+function targetSheet() {
+  const now = Date.now(), t = D.settings.target;
+  let date = t && daysTo(t.date, now) >= 0 ? t.date : null; const pct = t ? t.pct : 80;
+  // Start from the day today's pace would get there, so the first suggestion is one that works.
+  if (!date) { const d = SCHED.reach(forecastInput(now), D.settings.newPerDay, pct / 100); date = ymd(addDays(now, d == null ? 180 : d + 3)); }
+  openSheet(`${sheetTop('Study target')}<div class="pbody">
+    <p style="margin:0 0 14px">Pick a date, and the app works out how many new words you need each day. A word counts as learned once it can wait 30 days between reviews. This covers the words you've picked on the Study screen.</p>
+    <label class="field"><span>Finish by</span><input type="date" id="t-date" value="${date}" min="${ymd(addDays(now, 1))}" max="${ymd(addDays(now, 365))}"></label>
+    <label class="field"><span>How much to learn</span><select id="t-pct">${PCTS.map(n => `<option value="${n}"${n === pct ? ' selected' : ''}>${n}% of the words</option>`).join('')}</select></label>
+    <p class="cnote" id="t-say" role="status" style="margin:0 0 14px"></p>
+    <div class="row"><button class="btn pri" data-act="target-save">Save target</button>${t ? '<button class="btn danger" data-act="target-off">Remove target</button>' : ''}</div></div>`);
+  targetSay();
+}
+function targetSay() {
+  const now = Date.now(), date = val('t-date'), pct = +val('t-pct'), days = date ? daysTo(date, now) : -1, b = $('[data-act=target-save]');
+  let say = 'Pick a date from tomorrow up to a year from now.', ok = false;
+  if (days >= 1 && days <= 365) {
+    const input = forecastInput(now);
+    if (!input.cards.length && !input.fresh) say = 'Pick some words on the Study screen first.';
+    else { const p = SCHED.plan(input, days, pct / 100); say = planText(p, date, pct, now); ok = p.ok; }
+  }
+  $('#t-say').textContent = say; b.disabled = !ok;
+}
+
+function newLeft() { const t = today(); return Math.max(0, pace() + (t.extra || 0) - (t.new || 0)); }
 
 /* ------------------------------------------------------------ grades and what's due */
 // A card's grade is its chance of being remembered right now, on AlgoApp's forgetting curve
@@ -288,8 +374,8 @@ function estimate(nn, nl, nr) {
 // How long the rest of the new words will take after today's, at the pace set in Settings.
 function newLater(left) {
   if (left <= 0) return '';
-  const days = Math.ceil(left / D.settings.newPerDay);
-  return `${left} more new word${left === 1 ? '' : 's'} after today, about ${days} day${days === 1 ? '' : 's'} at ${D.settings.newPerDay} a day.`;
+  const n = pace(), days = Math.ceil(left / n);
+  return `${left} more new word${left === 1 ? '' : 's'} after today, about ${days} day${days === 1 ? '' : 's'} at ${n} a day.`;
 }
 function pools(now) {
   const learn = [], rev = [], neu = [], end = addDays(now, 1);
@@ -528,6 +614,7 @@ function studyView() {
       ${any ? `<button class="btn pri wide" data-act="start">Study now <small class="est">· ${esc(estimate(nn, nl, nr))}</small></button>` : (p.neuAll ? `<button class="btn pri wide" data-act="more">Learn 10 more new words</button>` : `<button class="btn pri wide" data-act="cram">Quick practice</button>`)}
       ${later ? `<p class="cnote">${esc(later)}</p>` : ''}</div></div>
 
+  ${targetCard(now)}
   <section>${wordsChartCard(sel, now, 'The words you picked')}</section>
 
   <section><h2>What to study</h2>
@@ -672,13 +759,14 @@ function statsView() {
 }
 
 function settingsView() {
-  const s = D.settings;
+  const s = D.settings, tn = targetNow(Date.now()), tgt = tn && tn.state === 'on' ? tn : null;
   const fromAlgo = Object.keys(D.cards).filter(k => D.cards[k].algo && BY_ID.has(k.split(':')[0])).length;
   const bySrc = SOURCES.map(x => [x.name, WORDS.filter(w => w.src.includes(x.id)).length]).filter(x => x[1]);
   return `<div class="head"><div><h1>Settings</h1><p class="sub">Saved on this device.</p></div></div>
   <div class="card"><div class="top"><span>Studying</span></div><div class="pbody">
-    <label class="toggle"><span>New words per day<small>They come first, taking turns with reviews. More a day also means more reviews later.</small></span>
-      <select id="s-new">${[5, 10, 15, 20, 30, 50].map(n => `<option${s.newPerDay === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label class="toggle"><span>New words per day<small>${tgt ? `Your study target sets this: ${tgt.plan.pace} a day now.` : 'They come first, taking turns with reviews. More a day also means more reviews later.'}</small></span>
+      <select id="s-new"${tgt ? ' disabled' : ''}>${[5, 10, 15, 20, 30, 50].map(n => `<option${s.newPerDay === n ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
+    <div class="toggle"><span>Study target<small>${s.target ? `${s.target.pct}% of your words by ${esc(longDate(dayT(s.target.date)))}.` : 'Pick a finish date and get a daily amount.'}</small></span><button class="btn" data-act="target">${s.target ? 'Change' : 'Set'}</button></div>
     <label class="toggle"><span>How well to remember<small>Words come back when your chance of knowing them drops to ${s.keep}%. Higher means more reviews.</small></span>
       <select id="s-keep">${KEEP.map(([n, name]) => `<option value="${n}"${s.keep === n ? ' selected' : ''}>${name}</option>`).join('')}</select></label>
     <label class="toggle"><span>Daily goal<small>Reviews a day. Stats counts the days you reach it.</small></span>
@@ -913,6 +1001,9 @@ document.addEventListener('click', e => {
       break;
     }
     case 'import': $('#s-import').click(); break;
+    case 'target': targetSheet(); break;
+    case 'target-save': D.settings.target = {date: val('t-date'), pct: +val('t-pct')}; D.setAt = Date.now(); save(); closeSheet(); render(); toast('Target saved.'); break;
+    case 'target-off': D.settings.target = null; D.plan = null; D.setAt = Date.now(); save(); closeSheet(); render(); toast('Target removed.'); break;
     case 'import-dir': D.filters.dir = id; save(); closeSheet(); render(); toast('Switched to ' + (DIRNAME[id] || 'both ways') + '.'); break;
     case 'reset-all':
       if (!ok) { confirmSheet('Reset everything', 'All your progress, past answers, streak and edits on this device will be wiped. Words you added are kept. This cannot be undone unless you have a backup.', 'reset-all'); break; }
@@ -942,6 +1033,7 @@ document.addEventListener('change', e => {
     if (t.id === 'wcat') wcat = t.value; else if (t.id === 'wstat') wstat = t.value; else if (t.id === 'wgrade') wgrade = t.value; else wsort = t.value;
     wlimit = 80; $('#wres').innerHTML = wordsResults(); return; // only the list, so the menu keeps its focus
   }
+  if (t.id === 't-date' || t.id === 't-pct') { targetSay(); return; }
   if (t.id === 's-new') s.newPerDay = +t.value;
   else if (t.id === 's-keep') s.keep = +t.value;
   else if (t.id === 's-goal') s.dailyGoal = +t.value;

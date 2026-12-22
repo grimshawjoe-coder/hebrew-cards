@@ -135,7 +135,7 @@ section{margin-top:28px}
 /* word list */
 .search{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-bottom:12px}
 .filters2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
-input[type=search],input[type=text],input[type=email],input[type=password],select,textarea{width:100%;min-height:46px;border-radius:12px;border:1.5px solid rgba(255,255,255,.35);background:var(--chip);color:#fff;padding:10px 14px;font-size:16px}
+input[type=search],input[type=text],input[type=email],input[type=password],input[type=date],select,textarea{width:100%;min-height:46px;border-radius:12px;border:1.5px solid rgba(255,255,255,.35);background:var(--chip);color:#fff;padding:10px 14px;font-size:16px}
 select option{color:#152238}
 input::placeholder,textarea::placeholder{color:var(--soft)}
 .card input,.card select,.card textarea{background:var(--field);color:var(--cardink);border-color:var(--line)}
@@ -233,3 +233,13 @@ input::placeholder,textarea::placeholder{color:var(--soft)}
 .mini .k{background:var(--bar)}.mini .hot{background:var(--barhot)}.mini .neu{background:var(--barnew)}
 @media(max-width:420px){.grade b{font-size:15px}.acts{gap:6px}.counts{gap:10px}}
 @media(prefers-reduced-motion:no-preference){.reveal{animation:up .25s ease-out}@keyframes up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
+
+/* study target */
+.tlink{margin:14px 0 0;text-align:center}
+.tnum{margin:0 0 10px;color:var(--muted)}
+.tnum b{font:600 28px/1.15 Rubik,system-ui,sans-serif;color:var(--cardink)}
+.tbar{position:relative;height:10px;border-radius:99px;background:var(--line)}
+.tbar i{display:block;height:100%;border-radius:99px;background:var(--m)}
+.tbar b{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--rule)}
+.tbar+.cnote{margin-bottom:14px}
+input[type=date]{-webkit-appearance:none;appearance:none;text-align:start}
